@@ -270,11 +270,15 @@ docker run -d --name hongguo-web \
 
 ### 服务端转码
 
-浏览器没有 VVC（H.266）解码器；1080P 是 HEVC、360P 是 H.264，中间几档只有装了 ffmpeg 7.1+ 的服务端转成 H.264 HLS 才能播。相关参数：
+浏览器没有 VVC（H.266）解码器；1080P 是 HEVC、360P 是 H.264，中间几档只有装了 ffmpeg 7.1+ 的服务端转成 H.264 HLS 才能播。
+
+默认用 libx264 软编。有 Intel/AMD 核显的 NAS 可设 `TRANSCODE_ENCODER=qsv`（Intel QSV）或 `vaapi`（AMD/Intel VAAPI）改用硬件编码，明显降低 CPU 占用；启动时会先做一次极小样本试编，编码器不可用或没有 `/dev/dri` 时自动回退 libx264，不会让转码链路起不来。`/health` 的 `transcodeEncoder` 字段显示编码器：转码前为配置值（`detail.pending=true`），首次转码试编后显示实际使用的编码器。相关参数：
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | FFMPEG_PATH | ffmpeg | 服务端转码用的 ffmpeg；官方镜像已装 7.1+，裸机需自行安装 |
+| TRANSCODE_ENCODER | x264 | 视频编码器：`x264`（默认软编）/ `qsv`（Intel 核显）/ `vaapi`（AMD/Intel VAAPI）/ `auto`（qsv→vaapi→x264）。不可用会自动回退 libx264 |
+| VAAPI_DEVICE | /dev/dri/renderD128 | VAAPI 渲染节点；用 `vaapi` 或 `auto` 且机器节点不同时改这里 |
 | TRANSCODE_PRESET | superfast | x264 编码预设；默认 `superfast`（1080P 比原 `veryfast` 快约 39%，弱 NAS 上 2× 播放更不易被转码拖慢）。追求画质可设 `veryfast`，极低配可设 `ultrafast` |
 | TRANSCODE_MAX_INPUT_BYTES | 100663296 | 单集转码输入上限（默认 96 MB） |
 | TRANSCODE_MAX_CONCURRENT | 2 | 同时进行的转码任务上限；槽位排满时先排队等待（见下一行），等不到才返回 503 BUSY |
@@ -565,6 +569,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.14.32**：修复 GitHub 多个 issue。① #4 服务端转码新增硬件编码：`TRANSCODE_ENCODER=x264|qsv|vaapi|auto`，QSV/VAAPI 不可用时自动回退 libx264，`/health` 增加 `transcodeEncoder`/`transcodeEncoderDetail`；compose 可按需挂载 `/dev/dri`。② #8 修复自动连播一次跳两集：换集期间锁住旧 video 的片尾事件，新地址挂上后才解锁。③ #13 改善高倍速下一集读秒：倍速下把转码预热延后到距片尾约 10 个媒体秒，既避免过早抢当前集 CPU，又能赶上切集。④ #12 手机播放器改为整屏窗口，视频占满可用高度、工具条移到画面下方，下一集/关闭在拇指可达的位置。⑤ #6/#7 复核下一集从 0 秒播放与 EVENT 渐进清单逻辑均正常。selftest 227 assertions 通过。
 - **v0.14.31**：对抗性审查修复。官方取址顺序改为 preload → SDK（1080P）→ 单集 video_model（720P 兜底）→ 旧签名链，避免单集先成功把 SDK 的 1080P 挡在 10 分钟缓存外；单集通道改为 60 秒复用同一设备身份（只有业务错误才换号）、受全局冷却约束、主机按 reading → b → hl → lf 回退，修复风控时反复注册/重复请求；补充 officialFetchPlan 与行为级 selftest，selftest 215 assertions 通过。
 - **v0.14.30**：接入 hongguoTV 0.16.30 的单集 `video_model` 取址（`POST https://reading.snssdk.com/novel/player/video_model/v1/`，扁平 JSON + V5 签名 7.4.7.32 / `field21=369`）。默认策略是「preload 优先、单集接口兜底」：preload 取到 1080P 时不会走单集接口；preload 空正文/失败时用单集接口补 720P，仍失败才回落 360P。实测单集接口 4/4 集返回 720P HEVC + CENC 密钥，`/api/play` 转 H.264 HLS、分片 Range 206 正常；切剧/多集连续取址也通过。`HONGGUO_CURRENT_APP=first` 可改为单集优先，`0` 关闭。
 - **v0.14.29**：修复内置红果播放 503、恢复全集高清。上游 2026-11 关闭了纯 HTTP 签名取址（video_tab / multi_video_model 一律返回 200 空正文），旧链路熔断后整站只剩 `compat` 360P，而官网公开地址只覆盖每部剧前 5 集，第 6 集起直接 503。本版改用 App 预热接口 `POST /novel/player/multi_video_model/preload/v1` 取完整 `video_model`（无需签名/设备注册，实测 4 个 sinfonline 镜像可用），复用既有的 CENC 解密与 ffmpeg 转码链路，**全部集数恢复 360P/480P/540P/720P/1080P 五档**（HEVC/VVC 档由服务端转成 H.264 HLS）。实测第 1/6/20/78 集 `/api/play` 均返回多档，1080P 分片首块与 HLS init 正常，浏览器实际播放 1080x1920、7 秒内缓冲 38 秒、无报错；七猫/西饭/牛牛/星芽四源回归通过，`server/selftest.mjs` 186 assertions 通过。可用 `HONGGUO_PRELOAD=0` 关闭该通道。

@@ -4,7 +4,7 @@ import { fail, statusOf, publicMessage, headersOf } from "./errors.mjs";
 import { createStaticHandler } from "./static.mjs";
 import { createStreamHandler } from "./stream.mjs";
 import { serveTranscodePlaylist, serveTranscodeFile, hlsTranscodeStats } from "./hls-tc.mjs";
-import { transcodeStats } from "./transcode.mjs";
+import { transcodeStats, transcodeEncoderConfigured, transcodeEncoderCached } from "./transcode.mjs";
 import { proxyMedia, proxyHls } from "./media.mjs";
 import { isPrivateHost } from "./net.mjs";
 
@@ -173,6 +173,14 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         active: sources.activeId,
         sources: sources.list().sources.length,
         accounts: Boolean(users),
+        // 转码编码器：x264（软编）或 qsv/vaapi（硬编）；detail 里带配置值与回退原因，便于排查。
+        // /health 必须快速返回：只用已探测到的结果；首次转码时才会真正试编并缓存，
+        // 未探测时 detail.pending=true，active 暂报配置值，避免把 ffmpeg 试编放进健康检查造成超时。
+        transcodeEncoder: (transcodeEncoderCached() || {}).active || transcodeEncoderConfigured(),
+        transcodeEncoderDetail: transcodeEncoderCached() || {
+          configured: transcodeEncoderConfigured(), active: "pending", hardware: false, device: "",
+          reason: "尚未进行转码检测（首次转码时自动确认）", pending: true,
+        },
         // 只暴露「要不要口令」，不暴露口令本身；前端据此在启动时决定是否弹口令框。
         tokenRequired: Boolean(token),
       })],

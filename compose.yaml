@@ -36,6 +36,11 @@ services:
 
       # ---------- 播放 / 安全 ----------
       MAX_STREAMS: "6"                     # 内置红果解密流的最大并发数
+
+      # ---------- 服务端转码 ----------
+      # 默认 libx264 软编。有 Intel/AMD 核显的 NAS 可改 qsv/vaapi 硬件编码（CPU 占用明显更低）：
+      # TRANSCODE_ENCODER: "qsv"             # x264（默认）/ qsv / vaapi / auto；不可用会自动回退 x264
+      # VAAPI_DEVICE: "/dev/dri/renderD128"  # VAAPI 渲染节点（用 vaapi/auto 且节点不同时改）
       ALLOW_PRIVATE_MEDIA: "0"             # 1=允许 /api/media、/api/hls 代理内网地址（默认 0 拒绝，防 SSRF）
       ALLOW_PRIVATE_FETCH: "0"             # 1=允许 JS 源 fetch 与按 URL 导入源访问内网地址（默认 0 拒绝，防 SSRF）
 
@@ -75,6 +80,14 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+    # ---------- 硬件编码（可选）----------
+    # 用 qsv/vaapi 时需要把宿主机核显设备透传进容器，并按需把用户加入 video/render 组：
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - video
+    #   - render
 
     # ---------- 安全加固（容器内只允许写挂载卷与 /tmp） ----------
     read_only: true

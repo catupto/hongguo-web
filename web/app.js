@@ -6,7 +6,7 @@
   var state = {
     sources: [], source: '', classes: [], items: [], page: 1, hasMore: false,
     mode: 'home', tid: '', q: '', detail: null, line: 0, epIdx: 0, viewSource: '',
-    hls: null, hlsMode: false, hlsLive: false, busyRetries: 0, histKey: null, lastSave: 0, pendingSeek: 0,
+    hls: null, hlsMode: false, hlsLive: false, busyRetries: 0, histKey: null, lastSave: 0, pendingSeek: 0, epSwitching: false,
     pendingResume: null, pendingPlay: null,
     rate: 1, quality: -1, levels: [], qualityOptions: [], qualityNote: '',
     qualityKey: '', playKind: '', hevcCap: null, hevcFallback: false, silentSeek: false, hevcWarned: false,
@@ -1494,7 +1494,10 @@
     var d = state.detail; if (!d) return;
     var line = d.lines[lineIdx]; if (!line) return;
     var ep = line.episodes[epIdx]; if (!ep) return;
-    state.autoNextLatch = false;
+    // 换集期间先锁住自动连播：旧 video 还停在片尾，/api/play 尚未回来时它的
+    // timeupdate/ended 不能再次触发 scheduleAutoNext，否则一次自动连播会连跳两集。
+    state.epSwitching = true;
+    state.autoNextLatch = true;
     if (!recovering) state.falseEndRecovered = false; // 换集/手动重播才重置；自动恢复保留一次性标志
     state.lastPos = Math.max(0, Math.floor(startAt || 0));
     state.line = lineIdx; state.epIdx = epIdx;
@@ -1522,6 +1525,8 @@
       openPlayer(r.url, r.type, startAt, autoNext, r.quality, r);
     }).catch(function (e) {
       if (mySeq !== playSeq || state.detail !== d) return;
+      state.epSwitching = false;
+      state.autoNextLatch = false;
       var msg = (e && e.message) || '未知错误';
       if (autoNext) toast('下一集播放失败：' + msg);
       else { toast('播放失败：' + msg); showPlayerError(msg); }
@@ -2354,6 +2359,8 @@
     if (state.hlsMode) attachHls(url);
     else v.src = url;
     applyRate();
+    // 新地址已经挂上：这时才允许下一轮自动连播，并解除换集锁。
+    state.epSwitching = false;
     state.autoNextLatch = false;
     armPlayWatchdog();
     var p = v.play();
@@ -2521,6 +2528,7 @@
 
   // 片尾自动连播：ended 事件在某些浏览器/HLS 场景不稳定，timeupdate 临近片尾作为兜底。
   function scheduleAutoNext() {
+    if (state.epSwitching) return;   // 正在切集：旧 video 的片尾事件不能重复触发下一集
     if (state.autoNextLatch) return;
     var v = $('video');
     if (!v) return;
@@ -2681,7 +2689,7 @@
       if (state.hlsMode && state.hlsLive) return;
       if (v.currentTime < 5) return;   // 极短窗口（清单刚就绪）不参与片尾判定
       // 临近片尾提前抓下一集的分集直链：切集时直接复用，避免「切了再等取址」的卡顿。
-      if (v.duration - v.currentTime <= prefetchAhead()) prefetchNext();
+      if (v.duration - v.currentTime <= prefetchAhead()) prefetchNext(v);
       if (v.currentTime > 0 && v.duration - v.currentTime <= 0.6) scheduleAutoNext();
     });
     v.addEventListener('pause', function () { saveProgress(v); });
@@ -2820,6 +2828,7 @@
   var prefetchEl = null;
   var prefetchKey = '';
   var prefetchAbort = null;
+  var prefetchWarmTimer = null;
 
   // 缓存键含「源 + 剧 + 线路 + 集序号」，换源/换剧/换线路都不会误命中。
   function episodePlayKey(lineIdx, epIdx) {
@@ -2839,7 +2848,7 @@
     // （红果 HLS 一开始只报十几秒），不能把它误当成「这一集只剩十几秒」而立刻预取下一集。
     if ((v.currentTime || 0) < 5) return;
     if (v.duration - (v.currentTime || 0) > prefetchAhead()) return;
-    prefetchNext();
+    prefetchNext(v);
   }
   // 预取要挑「下一集真正会播的那一档」：默认 auto 可能是 HEVC/VVC，不支持 HEVC 的机子预热了也白费。
   function prefetchUrlFor(r) {
@@ -2922,7 +2931,34 @@
     el.src = u;
   }
 
-  function prefetchNext() {
+  function clearPrefetchWarm() {
+    if (prefetchWarmTimer) { clearTimeout(prefetchWarmTimer); prefetchWarmTimer = null; }
+  }
+  // 倍速下预热下一集转码清单要更晚：太早等于多起一个 ffmpeg 抢当前集的 CPU（v0.14.27 的教训），
+  // 太晚又赶不上切集。取「距片尾约 10 个媒体秒」再开始预热，2× 折合 5 秒墙钟，够首段转出来。
+  function warmNextLater(url, type, key, v, isHls) {
+    clearPrefetchWarm();
+    var rate = Math.max(1, state.rate || 1);
+    var nativeHls = state.playKind === "native" && isHls;
+    if (!nativeHls || rate <= 1.25) {
+      warmPrefetchUrl(url, type, key);
+      return;
+    }
+    var remain = (v && isFinite(v.duration)) ? Math.max(0, v.duration - (v.currentTime || 0)) : 0;
+    var warmLead = Math.max(6, 10 / rate);   // 媒体秒
+    var delay = Math.max(0, (remain - warmLead) / rate * 1000);
+    var runWarm = function () {
+      prefetchWarmTimer = null;
+      if ($('player').classList.contains('hidden')) return;
+      // 剧/线路/集已经变了就不再为旧 key 起转码。
+      if (episodePlayKey(state.line, (state.epIdx || 0) + 1) !== key) return;
+      warmPrefetchUrl(url, type, key);
+    };
+    if (delay <= 0) runWarm();
+    else prefetchWarmTimer = setTimeout(runWarm, Math.round(delay));
+  }
+
+  function prefetchNext(v) {
     if ($('player').classList.contains('hidden')) return;
     var d = state.detail; if (!d) return;
     var line = d.lines[state.line]; if (!line) return;
@@ -2945,11 +2981,11 @@
       trimPrefetch();
       if (prefetchKey === key) prefetchKey = '';
       // 再按实际会播的档位预拉首段：HLS 清单请求会让服务端提前开始转码。
-      // 但倍速播放时（尤其弱 NAS）这等于再起一个 ffmpeg 抢当前集的 CPU，反而造成片尾卡顿：
-      // 倍速下只缓存上面的 /api/play 响应，不再预热转码清单。
-      if (!(state.playKind === "native" && (state.rate || 1) > 1.25)) {
-        warmPrefetchUrl(prefetchUrlFor(r), r.type, key);
-      }
+      var url = prefetchUrlFor(r);
+      var opts = (r.quality && Array.isArray(r.quality.options)) ? r.quality.options : [];
+      var isHls = r.type === "hls" || /\.m3u8(\?|$)/i.test(String(url || "")) ||
+        opts.some(function (o) { return o.hls; });
+      warmNextLater(url, r.type, key, v, isHls);
     }).catch(function () { if (prefetchKey === key) prefetchKey = ''; });
   }
   function trimPrefetch() {
@@ -2957,6 +2993,7 @@
   }
   function stopPrefetch() {
     prefetchKey = '';
+    clearPrefetchWarm();
     if (prefetchAbort) { try { prefetchAbort.abort(); } catch (e) {} prefetchAbort = null; }
     if (!prefetchEl) return;
     try { prefetchEl.removeAttribute('src'); prefetchEl.load(); if (prefetchEl.parentNode) prefetchEl.parentNode.removeChild(prefetchEl); } catch (e) {}
@@ -2975,6 +3012,7 @@
     hidePlayerError();
     clearDiag();
     state.autoNextLatch = false;
+    state.epSwitching = false;
     saveProgress(v);
     try { v.pause(); } catch (e) {}
     v.removeAttribute('src'); try { v.load(); } catch (e) {}

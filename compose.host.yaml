@@ -76,6 +76,13 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    # ---------- 硬件编码（可选）----------
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - video
+    #   - render
+
     security_opt:
       - no-new-privileges:true
     cap_drop:

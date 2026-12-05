@@ -30,7 +30,7 @@ import {
   reportReject,
 } from "./breaker.mjs";
 import { fail, headersOf, publicMessage, statusOf } from "./errors.mjs";
-import { h264Args } from "./transcode.mjs";
+import { h264Args, transcodeEncoderInfo, resetTranscodeEncoderCache } from "./transcode.mjs";
 import { createOfficial, officialFetchPlan } from "./official.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -612,6 +612,38 @@ ok(hevcArgs.includes("-maxrate 2500k") && hevcArgs.includes("-bufsize 5000k"), "
 const vvcArgs = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true }).join(" ");
 ok(vvcArgs.includes("-maxrate 2500k") && vvcArgs.includes("-bufsize 5000k"), "VVC 也补上码率上限");
 ok(vvcArgs.includes("-map 1:a:0"), "VVC 音频取自第二个输入");
+
+// 硬件编码：参数生成与配置回退（不依赖本机是否有核显）
+section("硬件编码器（TRANSCODE_ENCODER）");
+const savedEncoderEnv = process.env.TRANSCODE_ENCODER;
+delete process.env.TRANSCODE_ENCODER;
+resetTranscodeEncoderCache();
+{
+  const info = transcodeEncoderInfo();
+  eq(info.configured, "x264", "默认 TRANSCODE_ENCODER=x264");
+  eq(info.active, "x264", "默认实际编码器是 libx264");
+  eq(info.hardware, false, "默认不是硬件编码");
+
+  const qsvArgs = h264Args({ kind: "hevc", mp4File: "x.mp4", hasAudio: true }, { encoder: "qsv" }).join(" ");
+  ok(qsvArgs.includes("-c:v h264_qsv") && !qsvArgs.includes("libx264"), "encoder=qsv 使用 h264_qsv");
+  ok(qsvArgs.includes("-global_quality 23") && qsvArgs.includes("-maxrate 2500k"), "qsv 带质量与码率上限");
+
+  const vaapiArgs = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true }, { encoder: "vaapi" }).join(" ");
+  ok(vaapiArgs.includes("-vaapi_device") && vaapiArgs.includes("-c:v h264_vaapi"), "encoder=vaapi 使用 h264_vaapi 并指定设备");
+  ok(vaapiArgs.includes("format=nv12,hwupload") && vaapiArgs.includes("-qp 23"), "vaapi 先 nv12/hwupload 再编码");
+
+  const x264Args = h264Args({ kind: "hevc", mp4File: "x.mp4", hasAudio: true }, { encoder: "x264" }).join(" ");
+  ok(x264Args.includes("-c:v libx264") && x264Args.includes("-crf 23"), "encoder=x264 保持原软件参数");
+
+  process.env.TRANSCODE_ENCODER = "bogus";
+  resetTranscodeEncoderCache();
+  const bogus = transcodeEncoderInfo();
+  eq(bogus.active, "x264", "未知 TRANSCODE_ENCODER 回退 libx264");
+  ok(bogus.reason.includes("未知 TRANSCODE_ENCODER"), "未知配置给出中文原因");
+}
+if (savedEncoderEnv === undefined) delete process.env.TRANSCODE_ENCODER;
+else process.env.TRANSCODE_ENCODER = savedEncoderEnv;
+resetTranscodeEncoderCache();
 
 // ------------------------------------------- 官方取址行为（v0.14.31 回归）
 section("官方取址行为（v0.14.31）");

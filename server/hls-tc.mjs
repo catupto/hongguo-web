@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fail } from "./errors.mjs";
 import { QUALITIES } from "./stream.mjs";
-import { transcodeAvailable, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args } from "./transcode.mjs";
+import { transcodeAvailable, transcodeEncoderInfo, stageVvcInput, stageHevcInput, stageHevcStream, pumpHevcStream, hevcTranscodeEnabled, dropStage, h264Args } from "./transcode.mjs";
 
 const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 // 2 秒一个分片：转码慢于播放时等待粒度更小，2× 倍速下的卡顿更短、起播也更快。
@@ -30,7 +30,7 @@ const SEGMENT_RE = /^seg_\d{5}\.m4s$/;
 const INIT_NAME = "init.mp4";
 const jobs = new Map();
 let running = 0;
-const STATS = { started: 0, done: 0, failed: 0, cancelled: 0, lastError: "", lastAt: 0 };
+const STATS = { started: 0, done: 0, failed: 0, cancelled: 0, encoderFallbacks: 0, lastError: "", lastAt: 0 };
 
 export function hlsTranscodeStats() {
   return { available: transcodeAvailable(), active: running, jobs: jobs.size, limit: MAX_CONCURRENT, queueWaitMs: QUEUE_WAIT_MS, ttlMs: TTL_MS, jobTimeoutMs: JOB_TIMEOUT_MS, idleMs: IDLE_MS, ...STATS };
@@ -88,6 +88,9 @@ async function createJob({ provider, epId, quality, logger }) {
     cancelled: false,
   };
   jobs.set(key, job);
+  const encInfo = transcodeEncoderInfo();
+  job.encoder = encInfo.active;
+  if (encInfo.configured !== encInfo.active) STATS.encoderFallbacks += 1;
   running += 1;
   STATS.started += 1;
   job.promise = runJob(job, { provider, logger }).finally(() => {
@@ -127,7 +130,7 @@ async function runJob(job, { provider, logger }) {
   job.state = "running";
   // 每 SEGMENT_SEC 秒一个分片，并强制在同样整数倍处插关键帧——否则 x264 默认 GOP 会让分片忽长忽短，
   // hls.js 的起播/拖动都会变慢。EVENT 类型清单允许播放中继续追加分片。
-  const args = h264Args(staged).concat([
+  const args = h264Args(staged, { encoder: job.encoder }).concat([
     "-force_key_frames", `expr:gte(t,n_forced*${SEGMENT_SEC})`,
     "-f", "hls",
     "-hls_time", String(SEGMENT_SEC),
@@ -158,7 +161,7 @@ async function runJob(job, { provider, logger }) {
         job.error = "";
         STATS.done += 1;
         STATS.lastAt = Date.now();
-        if (logger) logger({ event: "hls_transcode_done", epId: job.epId, quality: job.quality });
+        if (logger) logger({ event: "hls_transcode_done", epId: job.epId, quality: job.quality, encoder: job.encoder });
       } else if (job.cancelled) {
         job.state = "failed";
         job.error = String(message || "无人观看，已自动取消转码");
@@ -171,7 +174,7 @@ async function runJob(job, { provider, logger }) {
         STATS.failed += 1;
         STATS.lastError = job.error;
         STATS.lastAt = Date.now();
-        if (logger) logger({ event: "hls_transcode_failed", epId: job.epId, quality: job.quality, error: job.error });
+        if (logger) logger({ event: "hls_transcode_failed", epId: job.epId, quality: job.quality, encoder: job.encoder, error: job.error });
       }
       resolve();
     };
