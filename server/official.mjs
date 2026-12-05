@@ -10,15 +10,12 @@ import { createSdkPlayback } from "./sdk-playback.mjs";
 
 // 红果（番茄小说 App，aid=8662）官方播放取址。
 //
-// 2026-11-16 复核（对齐 jackotom/hongguo-drama 与 tsukiyo-zero/hongguoTV 的可用实现）：
-//   0) 2026-11-20 起首选「V5 无正文 GET video_tab」（x-khronos/x-helios/x-medusa，不带 x-ss-stub/_rticket 之外的正文头），
-//      这是目前唯一稳定返回 1080P/720P 全档位的通道；下面的 V5 POST 与旧 x-argus 链路只作兜底。
-//   1) 旧链路必须带完整签名头（x-argus / x-ladon），且必须使用「平台匿名注册的一次性设备身份」；
-//      server/sign/argus.cjs 与参考实现的 x-argus / x-ladon 逐字节一致（20 组 GET/POST 用例）。
-//   2) 首选签名 GET /reading/bookapi/video_tab/multi_video_model/v1/；
-//      仅当返回空正文时才补发一次签名 POST /novel/player/multi_video_model/v1/（旧链路）。
-//   3) 同一设备身份第二次取址会被回 0 字节，所以每次取址重新注册（60 秒内复用，避免把注册接口打成风控）。
-//   4) 空正文 = 风控/限流：全局冷却，冷却期内直接回落 360P 兼容通道，绝不重试轰炸。
+// 取址顺序（v0.14.31）：preload → SDK v5（1080P）→ 单集 video_model（720P 兜底）→ 旧签名链。
+//   - preload 无需签名/设备注册，实测可返回 360P–1080P 全档与 CENC 密钥，是首选入口。
+//   - SDK v5 需要 Python3 + unicorn + pycryptodome，能取 1080P/720P 全档；生产镜像已内置。
+//   - 单集 video_model 默认复用 60 秒设备身份（只有业务错误才换号），主机按 reading → b → hl → lf 回退。
+//   - 单集与旧链的空正文 / 403 / 429 进入全局冷却；冷却期只保留 preload 与 SDK，不反复注册/轰炸上游。
+// 旧链路（video_tab / multi_video_model）保留作最后兜底，纯 HTTP 签名对匿名设备多为 200 空正文。
 // 紧急回退：HONGGUO_OFFICIAL_UNSIGNED=1 时改用旧的「无签名 + 注册身份」请求（仅在确认上游放开时使用）。
 const MODEL_HOST = "https://api5-normal-sinfonlineb.fqnovel.com";
 const MODEL_PATH = "/novel/player/multi_video_model/v1/";
@@ -74,8 +71,42 @@ const V5_UA =
 // hongguoTV 0.16.30 改用 App 当前版本的单集接口：query 74332→74732 / 7.4.7.32，
 // 正文是「扁平 JSON」而不是 mixed_video_id_map，且响应直接从 data.video_model 取。
 // 该接口经 reading.snssdk.com，签名仍需 V5（x-khronos/x-helios/x-medusa）。
-const CURRENT_APP_HOST = "reading.snssdk.com";
+const CURRENT_APP_HOSTS = [
+  "reading.snssdk.com",
+  "api5-normal-sinfonlineb.fqnovel.com",
+  "api5-normal-hl.fqnovel.com",
+  "api5-normal-lf.fqnovel.com",
+];
 const CURRENT_APP_PATH = "/novel/player/video_model/v1/";
+
+// 取址计划（纯函数，便于 selftest 钉住顺序与冷却语义）：
+//   默认：preload → SDK → currentApp → 旧签名链
+//   first：currentApp → preload → SDK → 旧签名链
+//   冷却：跳过 currentApp 与旧签名链，只保留 preload / SDK。
+export function officialFetchPlan({ currentAppMode = "1", sdkAvailable = false, cooling = false } = {}) {
+  const mode = String(currentAppMode == null ? "" : currentAppMode).trim().toLowerCase();
+  const off = mode === "0" || mode === "off" || mode === "false";
+  const first = mode === "first";
+  const coolingNow = Boolean(cooling);
+  const currentApp = !off && !coolingNow;
+  const order = [];
+  if (first && currentApp) order.push("currentApp");
+  order.push("preload");
+  if (sdkAvailable) order.push("sdk");
+  if (!first && currentApp) order.push("currentApp");
+  if (!coolingNow) order.push("signed");
+  return {
+    mode,
+    off,
+    cooling: coolingNow,
+    preload: true,
+    sdk: Boolean(sdkAvailable),
+    firstCurrentApp: first && currentApp,
+    currentApp,
+    signed: !coolingNow,
+    order,
+  };
+}
 const CURRENT_APP_DEVICE = {
   aid: "8662",
   app_name: "novelread",
@@ -266,14 +297,21 @@ export function signPlaybackRequest({ epId, identity, ts, ticket, randField, lad
   };
 }
 
-export function createOfficial({ register, deriveContentKey, devices } = {}) {
+export function createOfficial({ register, deriveContentKey, devices, sdk } = {}) {
   if (typeof register !== "function" || typeof deriveContentKey !== "function")
     throw new Error("createOfficial 需要 register / deriveContentKey");
 
   const cache = new Map(); // epId -> { time, value } | { time, error }
   // 2026-11-23 起上游把播放授权升级为 SDK 门控：纯 HTTP 签名一律 200 空正文。
   // 优先用官方 SDK v5 取 model（可拿到 1080P/720P 全档 + CENC 密钥），失败再走旧的签名链。
-  const sdkPlayback = String(process.env.HONGGUO_SDK_PLAYBACK || "1") === "0" ? null : createSdkPlayback();
+  // 允许注入 SDK 适配器（selftest 用假实现钉住「SDK 先于 currentApp」的顺序）；
+  // 生产不传时按环境变量创建真实子进程通道。
+  const sdkPlayback =
+    sdk !== undefined
+      ? sdk
+      : String(process.env.HONGGUO_SDK_PLAYBACK || "1") === "0"
+        ? null
+        : createSdkPlayback();
   const CACHE_MAX = Math.max(16, Number(process.env.HONGGUO_MODEL_CACHE_MAX || 512) || 512);
   // 写入统一走这里：刷新插入顺序 + 超上限时淘汰最旧，避免长期运行内存单调增长。
   function remember(key, entry) {
@@ -299,10 +337,27 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       register,
     });
 
-  const stats = { requests: 0, ok: 0, empty: 0, signed: 0, failed: 0, rotated: 0, lastError: "", lastErrorAt: 0, registered: 0, invalidated: 0 };
+  const stats = {
+    requests: 0,
+    ok: 0,
+    empty: 0,
+    signed: 0,
+    failed: 0,
+    rotated: 0,
+    lastError: "",
+    lastErrorAt: 0,
+    registered: 0,
+    invalidated: 0,
+    currentAppOk: 0,
+    currentAppFailed: 0,
+    currentAppSkipped: 0,
+    currentAppRetries: 0,
+    currentAppRisk: 0,
+    currentAppHttp: 0,
+  };
   // 空响应后的全局冷却截止时间（见 EMPTY_COOLDOWN）。
   let quietUntil = 0;
-  // 播放取址用的「一次性设备身份」（含 cdid）。60 秒内复用，避免每发都注册把注册接口打成风控。
+  // 播放取址用的设备身份（含 cdid）。60 秒内复用，只有业务错误才换号。
   let playIdentity = null;
   let playIdentityAt = 0;
   // 设备身份现状随 /api/metrics 一起暴露（source / 轮换次数 / 被节流次数），只含脱敏设备号。
@@ -310,7 +365,7 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     get: () => {
       const base = store.stats();
       const id = playIdentity && playIdentity.device_id ? String(playIdentity.device_id) : "";
-      // 播放通道用一次性身份（register 直取），脱敏后暴露给 /api/metrics，便于确认「真的每次换新身份」。
+      // 播放通道身份脱敏后暴露给 /api/metrics，便于确认当前设备与最近一次换号时间。
       const masked = id ? (id.length <= 8 ? "***" : id.slice(0, 4) + "***" + id.slice(-3)) : "";
       return { ...base, playDevice: masked, playDeviceAt: playIdentityAt };
     },
@@ -327,9 +382,9 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     stats.lastErrorAt = Date.now();
   }
 
-  // 播放取址的身份：必须带 cdid（与注册 payload 同一份），且每次取址尽量用新身份。
-  // register() 就是 vendor 的 registerPlaybackDevice（本地已改为返回 cdid）。
-  // 60 秒内复用同一身份，避免每发都注册、把注册接口打成风控。
+  // 播放取址的身份：必须带 cdid（与注册 payload 同一份）。
+  // 默认复用 60 秒内的身份；只有 currentApp 业务错误才 fresh=true 换号，
+  // 避免每次取址都注册、把注册接口打成风控（对齐 hongguoTV 的 PlaybackDeviceSession）。
   async function getPlayIdentity(fresh = false) {
     if (!fresh && playIdentity && Date.now() - playIdentityAt < 60 * 1000) return playIdentity;
     let identity;
@@ -417,7 +472,8 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     const data = root.data || {};
     let model = data.video_model;
     if (typeof model === "string") model = JSON.parse(model);
-    if (!model || typeof model !== "object" || Array.isArray(model)) {
+    // data.video_model 可能是空对象，此时应回退到 data['1004'][epId] / video_model_data 中的有效条目。
+    if (!model || typeof model !== "object" || Array.isArray(model) || Object.keys(model).length === 0) {
       const rows = data["1004"] || data.video_model_data || data;
       const entry = rows && typeof rows === "object" ? rows[String(epId)] : null;
       model = entry && typeof entry === "object" ? entry.video_model : null;
@@ -428,42 +484,38 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     return model;
   }
 
-  // 单集 video_model（0.16.30 currentApp 协议）：POST reading.snssdk.com/novel/player/video_model/v1/
+  // 单集 video_model（0.16.30 currentApp 协议）：POST /novel/player/video_model/v1/
   // 扁平 JSON 正文，device_level=4 保留 HEVC；签名走 V5（字段 21=369 / 7.4.7.32）。
-  async function currentAppFetch({ epId, host, options = {} } = {}) {
-    // 官网兜底返回的 v1_ 字符串不是 App video_id，单集接口只接受纯数字 vid；直接跳过，免得白注册两次。
-    if (!/^[1-9]\d{9,29}$/.test(String(epId))) {
-      stats.currentAppSkipped = (stats.currentAppSkipped || 0) + 1;
-      return null;
-    }
-    let lastError = null;
-    // 上游偶尔对单个新注册身份回业务错误码（实测 100001/100103）；换一次新身份重试即可，403/429 才放弃。
-    const attempts = options.freshIdentity ? 1 : 2;
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const identity = await getPlayIdentity(true); // currentApp 身份也是一次性：复用第二次会回业务错误码，必须每次重新注册
-      const values = {
-        ...CURRENT_APP_DEVICE,
-        iid: String(identity.iid),
-        cdid: String(identity.cdid || ""),
-        device_id: String(identity.device_id),
-      };
-      const payload = JSON.stringify({
-        video_id: String(epId),
-        video_id_type: 0,
-        device_level: 4,
-        need_all_video_definition: true,
-        need_mp4_align: false,
-        use_os_player: false,
-        video_platform: 1024,
-        source: 4,
-        from_video_id: "",
-      });
-      const body = gzipSync(Buffer.from(payload, "utf8"));
-      const base = `https://${host || CURRENT_APP_HOST}${CURRENT_APP_PATH}`;
-      const signed = signPlaybackV5({ base, values, body, now: Date.now() });
-      stats.requests += 1;
-      stats.signed += 1;
-      const resp = await axios.request({
+  // v0.14.31 对抗性审查修复：
+  //   - 身份默认复用 60 秒缓存；只有业务错误才换新身份，避免每次取址都注册；
+  //   - 主机按 reading → b → hl → lf 回退；403/429/空正文进入全局冷却，不再打镜像；
+  //   - 冷却期内直接跳过，由调用方继续 SDK/旧链或回落 360P。
+  async function currentAppRequest({ epId, host, identity }) {
+    const values = {
+      ...CURRENT_APP_DEVICE,
+      iid: String(identity.iid),
+      cdid: String(identity.cdid || ""),
+      device_id: String(identity.device_id),
+    };
+    const payload = JSON.stringify({
+      video_id: String(epId),
+      video_id_type: 0,
+      device_level: 4,
+      need_all_video_definition: true,
+      need_mp4_align: false,
+      use_os_player: false,
+      video_platform: 1024,
+      source: 4,
+      from_video_id: "",
+    });
+    const body = gzipSync(Buffer.from(payload, "utf8"));
+    const base = "https://" + host + CURRENT_APP_PATH;
+    const signed = signPlaybackV5({ base, values, body, now: Date.now() });
+    stats.requests += 1;
+    stats.signed += 1;
+    let resp;
+    try {
+      resp = await axios.request({
         url: signed.url,
         method: "post",
         headers: {
@@ -482,26 +534,73 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
         transformRequest: [(data) => data],
         validateStatus: () => true,
       });
-      const label = "video_model";
-      if (resp.status === 403 || resp.status === 429) {
-        stats.empty += 1;
-        quietUntil = Date.now() + EMPTY_COOLDOWN;
-        throw new Error(label + " HTTP " + resp.status + "（风控）");
-      }
-      const text = typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data || {});
-      if (resp.status !== 200) throw new Error(label + " HTTP " + resp.status);
-      if (!text.trim()) {
-        stats.empty += 1;
-        quietUntil = Date.now() + EMPTY_COOLDOWN;
-        throw new Error(label + " 空响应（上游限流）");
-      }
-      try {
-        return parseCurrentAppModel(text, epId);
-      } catch (error) {
-        lastError = error;
-        const message = String((error && error.message) || error);
-        stats.currentAppRetries = (stats.currentAppRetries || 0) + 1;
-        if (!/错误码|缺少|没有 video_list/.test(message)) throw error;
+    } catch (error) {
+      const wrapped = new Error("video_model 网络错误: " + String((error && error.message) || error).slice(0, 160));
+      wrapped.code = "CURRENT_APP_TRANSIENT";
+      throw wrapped;
+    }
+    const label = "video_model";
+    if (resp.status === 403 || resp.status === 429) {
+      stats.currentAppRisk = (stats.currentAppRisk || 0) + 1;
+      quietUntil = Date.now() + EMPTY_COOLDOWN;
+      const error = new Error(label + " HTTP " + resp.status + "（风控）");
+      error.code = "CURRENT_APP_RISK";
+      throw error;
+    }
+    const text = typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data || {});
+    if (resp.status !== 200) {
+      stats.currentAppHttp = (stats.currentAppHttp || 0) + 1;
+      const error = new Error(label + " HTTP " + resp.status);
+      error.code = resp.status >= 500 ? "CURRENT_APP_TRANSIENT" : "CURRENT_APP_HTTP";
+      throw error;
+    }
+    if (!text.trim()) {
+      stats.empty += 1;
+      quietUntil = Date.now() + EMPTY_COOLDOWN;
+      const error = new Error(label + " 空响应（上游限流）");
+      error.code = "CURRENT_APP_EMPTY";
+      throw error;
+    }
+    try {
+      return parseCurrentAppModel(text, epId);
+    } catch (error) {
+      stats.currentAppRetries = (stats.currentAppRetries || 0) + 1;
+      error.code = "CURRENT_APP_PARSE";
+      throw error;
+    }
+  }
+
+  async function currentAppFetch({ epId, options = {} } = {}) {
+    // 官网兜底返回的 v1_ 字符串不是 App video_id，单集接口只接受纯数字 vid；直接跳过。
+    if (!/^[1-9]\d{9,29}$/.test(String(epId))) {
+      stats.currentAppSkipped = (stats.currentAppSkipped || 0) + 1;
+      return null;
+    }
+    if (Date.now() < quietUntil) {
+      stats.currentAppSkipped = (stats.currentAppSkipped || 0) + 1;
+      return null;
+    }
+    const hosts = Array.isArray(options.currentAppHosts) && options.currentAppHosts.length
+      ? options.currentAppHosts
+      : CURRENT_APP_HOSTS;
+    let identity = await getPlayIdentity(Boolean(options.freshIdentity));
+    let rotated = false;
+    let lastError = null;
+    for (const host of hosts) {
+      for (;;) {
+        try {
+          return await currentAppRequest({ epId, host, identity });
+        } catch (error) {
+          lastError = error;
+          const code = error && error.code;
+          if (code === "CURRENT_APP_RISK" || code === "CURRENT_APP_EMPTY") throw error;
+          if (code === "CURRENT_APP_PARSE" && !rotated && !options.freshIdentity) {
+            rotated = true;
+            identity = await getPlayIdentity(true);
+            continue;
+          }
+          break;
+        }
       }
     }
     throw lastError || new Error("video_model 取址失败");
@@ -568,7 +667,7 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     return parsePlayerModel(text, epId);
   }
 
-  // V5 无正文 GET video_tab（2026-11-20 上游唯一可用通道，对齐 jackotom/hongguo-drama 7.7）。
+  // V5 无正文 GET video_tab（2026-11-20 的历史通道，现作最后兜底，对齐 jackotom/hongguo-drama 7.7）。
   // 与 V5 POST 的区别：method=GET、body=null（正文摘要按空串算）、不发 x-ss-stub / x-ss-req-ticket、
   // 不发 Content-Type/Content-Encoding；query 里带 video_id 等 video_tab 专属字段，走 73932 播放器档。
   async function v5TabFetch({ epId, options = {}, host } = {}) {
@@ -806,20 +905,31 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     }
   }
 
-  // 取址顺序（对齐参考实现）：签名 GET video_tab（一次性身份）→ 空正文时补一发签名 POST。
-  // 每次取址最多 2 发；空正文/403/429 即全局冷却，宁可回落 360P，也不把 IP 打进惩罚窗。
+  // 取址顺序（v0.14.31 起）：preload → SDK（1080P）→ currentApp（720P 兜底）→ 旧签名链。
+  // 冷却只约束 currentApp 与旧签名链；空正文/403/429 进入全局冷却，避免把 IP 打进惩罚窗。
   // 并发合并：/api/play 和 /api/stream 常同时要同一集的 model，合并成一次上游请求，
   // 也避免「play 侧超时放弃、stream 侧又看到失败缓存」直接掉到 360P。
   async function runFetch(key, options = {}) {
     const unsigned = String(process.env.HONGGUO_OFFICIAL_UNSIGNED || "") === "1";
     let lastError = null;
     // 0.16.30 单集 video_model（currentApp 协议）。
-    // HONGGUO_CURRENT_APP=1（默认）：preload 失败后作为高优先级兜底（单集接口通常只回 720P，画质低于 preload 的 1080P）；
-    // HONGGUO_CURRENT_APP=first：放在 preload 之前先试；=0/off：完全关闭。
+    // v0.14.31 起默认顺序改为 preload → SDK（1080P）→ currentApp（720P 兜底）→ 旧签名链，
+    // 避免 currentApp 先成功把 SDK 的 1080P 永久挡在 10 分钟缓存之外。
+    // HONGGUO_CURRENT_APP=first 时仍可把 currentApp 提到最前；=0/off 关闭。
     const currentAppMode = String(process.env.HONGGUO_CURRENT_APP || "1").trim().toLowerCase();
-    const currentAppOff = currentAppMode === "0" || currentAppMode === "off" || currentAppMode === "false";
+    const plan = officialFetchPlan({
+      currentAppMode,
+      sdkAvailable: Boolean(sdkPlayback && sdkPlayback.available),
+      cooling: Date.now() < quietUntil,
+    });
+    let currentAppTried = false;
     const tryCurrentApp = async () => {
-      if (currentAppOff) return null;
+      if (!plan.currentApp) {
+        if (plan.cooling) stats.currentAppSkipped += 1;
+        return null;
+      }
+      if (currentAppTried) return null;
+      currentAppTried = true;
       try {
         const model = await currentAppFetch({ epId: key, options });
         stats.currentAppOk = (stats.currentAppOk || 0) + 1;
@@ -832,7 +942,7 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
         return null;
       }
     };
-    if (currentAppMode === "first") {
+    if (plan.firstCurrentApp) {
       const model = await tryCurrentApp();
       if (model) {
         quietUntil = 0;
@@ -842,7 +952,7 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       }
     }
     // 0) 首选 preload 通道：无需签名/设备注册，直接返回完整 video_model（全档 HEVC + CENC）。
-    //    2026-12-01 起这是唯一稳定可用的取址入口，失败才继续 SDK / 旧签名链。
+    //    2026-12-01 起这是唯一稳定可用的取址入口，失败才继续 SDK / currentApp / 旧签名链。
     try {
       const model = await preloadFetch(key);
       quietUntil = 0;
@@ -854,19 +964,9 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       stats.preloadFailed = (stats.preloadFailed || 0) + 1;
       stats.lastPreloadError = String((error && error.message) || error).slice(0, 300);
     }
-    // 0.16.30 单集 video_model：默认作为 preload 之后的高优先级兜底（preload 拿到 1080P 时不会走到这里）。
-    {
-      const model = await tryCurrentApp();
-      if (model) {
-        quietUntil = 0;
-        remember(key, { time: Date.now(), value: model });
-        stats.ok += 1;
-        return model;
-      }
-    }
-    // 1) SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时继续走旧链。
+    // 1) SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时才走 currentApp/旧链。
     // 注意：旧链的「空正文冷却」不影响 SDK 通道——冷却只说明纯 HTTP 签名已失效，SDK 仍可能成功。
-    if (sdkPlayback && sdkPlayback.available) {
+    if (plan.sdk && sdkPlayback) {
       try {
         const model = await sdkPlayback.resolve(key);
         quietUntil = 0;
@@ -878,6 +978,17 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
         stats.sdkFailed = (stats.sdkFailed || 0) + 1;
         stats.lastSdkError = String((error && error.message) || error).slice(0, 300);
         stats.lastSdkErrorAt = Date.now();
+      }
+    }
+    // 2) 单集 video_model：只作为 SDK 之后的高优先级兜底（通常 720P，低于 SDK 的 1080P）。
+    //    同一次 runFetch 最多试一次；first 模式已在前面试过，这里不会重复。
+    {
+      const model = await tryCurrentApp();
+      if (model) {
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return model;
       }
     }
     if (Date.now() < quietUntil) throw new Error("官方通道冷却中（上次空正文，稍后自动恢复）");
@@ -1028,8 +1139,8 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       cache.clear();
       return size;
     },
-    async info(epId) {
-      const model = await fetchModel(epId);
+    async info(epId, options = {}) {
+      const model = await fetchModel(epId, options);
       const tiers = tiersOf(model);
       return { tiers, expire: Number(model.url_expire) || 0, duration: Number(model.video_duration) || 0 };
     },

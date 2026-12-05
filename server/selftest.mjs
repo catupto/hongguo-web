@@ -9,6 +9,7 @@
 // 若上游 vendor 换了算法，这里失败是预期结果——先人工确认新算法正确，再更新向量。
 
 import crypto from "node:crypto";
+import axios from "axios";
 import fs from "node:fs";
 import zlib from "node:zlib";
 import path from "node:path";
@@ -30,6 +31,7 @@ import {
 } from "./breaker.mjs";
 import { fail, headersOf, publicMessage, statusOf } from "./errors.mjs";
 import { h264Args } from "./transcode.mjs";
+import { createOfficial, officialFetchPlan } from "./official.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -367,6 +369,29 @@ try {
 }
 eq(v5Rejected, true, "V5 缺少 cdid 时拒绝签名");
 
+// ------------------------------------------- 官方取址顺序（v0.14.31 对抗性审查）
+section("官方取址计划（officialFetchPlan）");
+
+const planDefault = officialFetchPlan({ currentAppMode: "1", sdkAvailable: true });
+eq(planDefault.order.join(","), "preload,sdk,currentApp,signed", "默认顺序 preload → SDK → currentApp → 旧签名链");
+eq(planDefault.firstCurrentApp, false, "默认不把 currentApp 提前");
+eq(planDefault.currentApp, true, "默认启用 currentApp");
+eq(planDefault.signed, true, "默认保留旧签名链");
+
+const planFirst = officialFetchPlan({ currentAppMode: "first", sdkAvailable: true });
+eq(planFirst.order.join(","), "currentApp,preload,sdk,signed", "first 模式 currentApp 提前，且只出现一次");
+eq(planFirst.firstCurrentApp, true, "first 模式标记提前");
+
+const planOff = officialFetchPlan({ currentAppMode: "off", sdkAvailable: true });
+eq(planOff.order.join(","), "preload,sdk,signed", "off 模式完全移除 currentApp");
+eq(planOff.currentApp, false, "off 模式 currentApp=false");
+
+const planCooling = officialFetchPlan({ currentAppMode: "1", sdkAvailable: true, cooling: true });
+eq(planCooling.order.join(","), "preload,sdk", "冷却期只保留 preload 与 SDK");
+eq(planCooling.currentApp, false, "冷却期跳过 currentApp");
+eq(planCooling.signed, false, "冷却期跳过旧签名链");
+
+
 // ------------------------------------------------------- 播放地址拆分/分类
 
 section("splitPlayUrl（线路 / 分集拆分）");
@@ -587,6 +612,229 @@ ok(hevcArgs.includes("-maxrate 2500k") && hevcArgs.includes("-bufsize 5000k"), "
 const vvcArgs = h264Args({ kind: "vvc", vFile: "v.h266", aFile: "a.mp4", hasAudio: true }).join(" ");
 ok(vvcArgs.includes("-maxrate 2500k") && vvcArgs.includes("-bufsize 5000k"), "VVC 也补上码率上限");
 ok(vvcArgs.includes("-map 1:a:0"), "VVC 音频取自第二个输入");
+
+// ------------------------------------------- 官方取址行为（v0.14.31 回归）
+section("官方取址行为（v0.14.31）");
+
+const ENV_KEYS = [
+  "HONGGUO_CURRENT_APP",
+  "HONGGUO_DEVICE_ID",
+  "HONGGUO_PRELOAD",
+  "HONGGUO_SDK_PLAYBACK",
+  "HONGGUO_OFFICIAL_UNSIGNED",
+];
+const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+const originalAdapter = axios.defaults.adapter;
+const BEHAVIOR_EP = "7706514645208534041";
+
+function modelOf(height) {
+  return {
+    video_list: [{
+      main_url: "https://cdn.example/" + height + ".mp4",
+      video_meta: {
+        vwidth: Math.round(height * 0.5625),
+        vheight: height,
+        definition: height + "p",
+        codec_type: "h264",
+        bitrate: 1000,
+      },
+    }],
+  };
+}
+
+function useAdapter(handler) {
+  axios.defaults.adapter = async (config) => {
+    const result = await handler(config);
+    return {
+      data: result && result.data !== undefined ? result.data : "",
+      status: result && result.status ? result.status : 200,
+      statusText: "",
+      headers: {},
+      config,
+      request: {},
+    };
+  };
+}
+
+function fakeSdk(model, calls, fail) {
+  return {
+    available: true,
+    resolve: async (id) => {
+      calls.push(String(id));
+      if (fail) throw new Error("sdk 取址失败");
+      return model;
+    },
+  };
+}
+
+function makeOfficial(sdk) {
+  let registers = 0;
+  const identity = { iid: "7000000000000001", cdid: "123e4567-e89b-42d3-a456-426614174000", device_id: "7000000000000002", source: "register" };
+  const official = createOfficial({
+    register: async () => {
+      registers += 1;
+      return { ...identity };
+    },
+    deriveContentKey: async () => Buffer.alloc(16),
+    devices: { get: async () => ({ ...identity }), stats: () => ({ registers: 0 }) },
+    sdk,
+  });
+  return { official, registers: () => registers };
+}
+
+async function rejected(promise) {
+  try {
+    await promise;
+    return null;
+  } catch (error) {
+    return error;
+  }
+}
+
+try {
+  delete process.env.HONGGUO_DEVICE_ID;
+  delete process.env.HONGGUO_OFFICIAL_UNSIGNED;
+  process.env.HONGGUO_PRELOAD = "1";
+  process.env.HONGGUO_CURRENT_APP = "1";
+
+  // 1) 默认顺序：SDK 成功时 currentApp 不应被调用（P0-1 画质回退）。
+  {
+    const sdkCalls = [];
+    let currentAppCalls = 0;
+    useAdapter((config) => {
+      const url = String(config.url || "");
+      if (url.includes("/preload/v1")) return { status: 500 };
+      if (url.includes("/novel/player/video_model/v1/")) {
+        currentAppCalls += 1;
+        return { status: 200, data: JSON.stringify({ code: 0, data: { video_model: modelOf(720) } }) };
+      }
+      return { status: 500 };
+    });
+    const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, false));
+    const info = await official.info(BEHAVIOR_EP);
+    eq(info.tiers[0].height, 1080, "SDK 成功时返回 1080P，而不是 currentApp 的 720P");
+    eq(currentAppCalls, 0, "SDK 成功时 currentApp 一次都不打");
+    eq(official.stats.currentAppOk, 0, "SDK 成功时 currentAppOk 保持 0");
+  }
+
+  // 2) SDK 失败后 currentApp 兜底；两次取址复用同一身份（P1 注册风暴）。
+  {
+    const sdkCalls = [];
+    let currentAppCalls = 0;
+    useAdapter((config) => {
+      const url = String(config.url || "");
+      if (url.includes("/preload/v1")) return { status: 500 };
+      if (url.includes("/novel/player/video_model/v1/")) {
+        currentAppCalls += 1;
+        return { status: 200, data: JSON.stringify({ code: 0, data: { video_model: modelOf(720) } }) };
+      }
+      return { status: 500 };
+    });
+    const { official, registers } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
+    const first = await official.info(BEHAVIOR_EP);
+    eq(first.tiers[0].height, 720, "SDK 失败后 currentApp 返回 720P");
+    eq(currentAppCalls, 1, "SDK 失败后 currentApp 只打一次");
+    eq(registers(), 1, "首次取址注册一次设备身份");
+    official.invalidate(BEHAVIOR_EP);
+    const second = await official.info(BEHAVIOR_EP);
+    eq(second.tiers[0].height, 720, "第二次取址仍返回 720P");
+    eq(currentAppCalls, 2, "第二次取址再打一次 currentApp");
+    eq(registers(), 1, "60 秒内复用同一身份，不再注册（P1 修复）");
+  }
+
+  // 3) currentApp 403 后进入冷却，第二次 fetch 在冷却期内跳过（P0-2 冷却）。
+  {
+    const sdkCalls = [];
+    let currentAppCalls = 0;
+    useAdapter((config) => {
+      const url = String(config.url || "");
+      if (url.includes("/preload/v1")) return { status: 500 };
+      if (url.includes("/novel/player/video_model/v1/")) {
+        currentAppCalls += 1;
+        return { status: 403 };
+      }
+      return { status: 500 };
+    });
+    const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
+    const first = await rejected(official.info(BEHAVIOR_EP));
+    ok(first instanceof Error, "currentApp 403 时首次取址失败");
+    eq(official.stats.currentAppRisk, 1, "403 计入 currentAppRisk");
+    official.invalidate(BEHAVIOR_EP);
+    const second = await rejected(official.info(BEHAVIOR_EP));
+    ok(second && /冷却/.test(String(second.message)), "冷却期内第二次取址直接报冷却，不再打 currentApp");
+    eq(currentAppCalls, 1, "冷却期内 currentApp 没有被再次调用（P0-2 修复）");
+    ok(official.stats.currentAppSkipped >= 1, "冷却期跳过计入 currentAppSkipped");
+  }
+
+  // 4) first 模式同一次 fetch 只打一次 currentApp（P1 重复尝试）。
+  {
+    const sdkCalls = [];
+    let currentAppCalls = 0;
+    process.env.HONGGUO_CURRENT_APP = "first";
+    useAdapter((config) => {
+      const url = String(config.url || "");
+      if (url.includes("/preload/v1")) return { status: 500 };
+      if (url.includes("/novel/player/video_model/v1/")) {
+        currentAppCalls += 1;
+        return { status: 403 };
+      }
+      return { status: 500 };
+    });
+    const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
+    const error = await rejected(official.info(BEHAVIOR_EP));
+    ok(error instanceof Error, "first 模式 currentApp 失败后继续降级并最终失败");
+    eq(currentAppCalls, 1, "first 模式同一次 fetch 只打一次 currentApp（P1 修复）");
+    process.env.HONGGUO_CURRENT_APP = "1";
+  }
+
+  // 5) 主机网络错误时回退下一 host（P1 host 回退）。
+  {
+    const sdkCalls = [];
+    let currentAppCalls = 0;
+    useAdapter((config) => {
+      const url = String(config.url || "");
+      if (url.includes("/preload/v1")) return { status: 500 };
+      if (url.includes("/novel/player/video_model/v1/")) {
+        currentAppCalls += 1;
+        if (url.includes("bad.example")) throw new Error("ECONNRESET");
+        return { status: 200, data: JSON.stringify({ code: 0, data: { video_model: modelOf(720) } }) };
+      }
+      return { status: 500 };
+    });
+    const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
+    const info = await official.info(BEHAVIOR_EP, { currentAppHosts: ["bad.example", "good.example"] });
+    eq(info.tiers[0].height, 720, "首个 host 网络错误后回退到第二个 host 并成功");
+    eq(currentAppCalls, 2, "host 回退只打两次 currentApp（坏 host + 好 host）");
+  }
+
+  // 6) data.video_model 为空对象时回退 data['1004'][epId]（P2 兼容修复）。
+  {
+    const sdkCalls = [];
+    let currentAppCalls = 0;
+    useAdapter((config) => {
+      const url = String(config.url || "");
+      if (url.includes("/preload/v1")) return { status: 500 };
+      if (url.includes("/novel/player/video_model/v1/")) {
+        currentAppCalls += 1;
+        return {
+          status: 200,
+          data: JSON.stringify({ code: 0, data: { video_model: {}, "1004": { [BEHAVIOR_EP]: { video_model: modelOf(720) } } } }),
+        };
+      }
+      return { status: 500 };
+    });
+    const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
+    const info = await official.info(BEHAVIOR_EP);
+    eq(info.tiers[0].height, 720, "video_model 为空对象时回退 1004 条目并返回 720P");
+    eq(currentAppCalls, 1, "空对象回退只打一次 currentApp");
+  }
+} finally {
+  axios.defaults.adapter = originalAdapter;
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+}
 
 // ------------------------------------------------------------------- 汇总
 
