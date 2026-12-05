@@ -69,6 +69,33 @@ const V5_DEVICE = {
 };
 const V5_UA =
   "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
+
+// ── 0.16.30 单集 video_model 接口（currentApp 协议）────────────────────────────
+// hongguoTV 0.16.30 改用 App 当前版本的单集接口：query 74332→74732 / 7.4.7.32，
+// 正文是「扁平 JSON」而不是 mixed_video_id_map，且响应直接从 data.video_model 取。
+// 该接口经 reading.snssdk.com，签名仍需 V5（x-khronos/x-helios/x-medusa）。
+const CURRENT_APP_HOST = "reading.snssdk.com";
+const CURRENT_APP_PATH = "/novel/player/video_model/v1/";
+const CURRENT_APP_DEVICE = {
+  aid: "8662",
+  app_name: "novelread",
+  version_code: "74732",
+  version_name: "7.4.7.32",
+  update_version_code: "74732",
+  manifest_version_code: "74732",
+  os: "android",
+  ssmix: "a",
+  channel: "update_64",
+  device_platform: "android",
+  device_type: "25053RT47C",
+  device_brand: "Redmi",
+  os_version: "16",
+  os_api: "36",
+  ac: "wifi",
+  language: "zh",
+  host_abi: "arm64-v8a",
+};
+const CURRENT_APP_UA = "okhttp/4.12.0";
 const signPlaybackV5 = v5.signPlaybackV5;
 
 // 空响应后的全局冷却：这段时间内不再打上游，直接让调用方回落 360P 兼容通道。
@@ -380,6 +407,105 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     return model;
   }
 
+  // currentApp 单集接口的响应：优先 data.video_model（object 或 JSON string），
+  // 兼容 data['1004'][epId].video_model。
+  function parseCurrentAppModel(text, epId) {
+    const root = JSON.parse(text);
+    if (!root || typeof root !== "object") throw new Error("video_model 响应不是对象");
+    const code = Number(root.code != null ? root.code : root.Code != null ? root.Code : 0);
+    if (code !== 0) throw new Error("video_model 返回错误码 " + code);
+    const data = root.data || {};
+    let model = data.video_model;
+    if (typeof model === "string") model = JSON.parse(model);
+    if (!model || typeof model !== "object" || Array.isArray(model)) {
+      const rows = data["1004"] || data.video_model_data || data;
+      const entry = rows && typeof rows === "object" ? rows[String(epId)] : null;
+      model = entry && typeof entry === "object" ? entry.video_model : null;
+      if (typeof model === "string") model = JSON.parse(model);
+    }
+    if (!model || typeof model !== "object" || Array.isArray(model)) throw new Error("video_model 响应缺少 model");
+    if (!Array.isArray(model.video_list) || !model.video_list.length) throw new Error("video_model 没有 video_list");
+    return model;
+  }
+
+  // 单集 video_model（0.16.30 currentApp 协议）：POST reading.snssdk.com/novel/player/video_model/v1/
+  // 扁平 JSON 正文，device_level=4 保留 HEVC；签名走 V5（字段 21=369 / 7.4.7.32）。
+  async function currentAppFetch({ epId, host, options = {} } = {}) {
+    // 官网兜底返回的 v1_ 字符串不是 App video_id，单集接口只接受纯数字 vid；直接跳过，免得白注册两次。
+    if (!/^[1-9]\d{9,29}$/.test(String(epId))) {
+      stats.currentAppSkipped = (stats.currentAppSkipped || 0) + 1;
+      return null;
+    }
+    let lastError = null;
+    // 上游偶尔对单个新注册身份回业务错误码（实测 100001/100103）；换一次新身份重试即可，403/429 才放弃。
+    const attempts = options.freshIdentity ? 1 : 2;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const identity = await getPlayIdentity(true); // currentApp 身份也是一次性：复用第二次会回业务错误码，必须每次重新注册
+      const values = {
+        ...CURRENT_APP_DEVICE,
+        iid: String(identity.iid),
+        cdid: String(identity.cdid || ""),
+        device_id: String(identity.device_id),
+      };
+      const payload = JSON.stringify({
+        video_id: String(epId),
+        video_id_type: 0,
+        device_level: 4,
+        need_all_video_definition: true,
+        need_mp4_align: false,
+        use_os_player: false,
+        video_platform: 1024,
+        source: 4,
+        from_video_id: "",
+      });
+      const body = gzipSync(Buffer.from(payload, "utf8"));
+      const base = `https://${host || CURRENT_APP_HOST}${CURRENT_APP_PATH}`;
+      const signed = signPlaybackV5({ base, values, body, now: Date.now() });
+      stats.requests += 1;
+      stats.signed += 1;
+      const resp = await axios.request({
+        url: signed.url,
+        method: "post",
+        headers: {
+          ...signed.headers,
+          "User-Agent": CURRENT_APP_UA,
+          Accept: "application/json",
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Encoding": "gzip",
+          "x-ss-stub": createHash("md5").update(body).digest("hex").toUpperCase(),
+        },
+        data: body,
+        timeout: MODEL_TIMEOUT,
+        responseType: "text",
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+        transformRequest: [(data) => data],
+        validateStatus: () => true,
+      });
+      const label = "video_model";
+      if (resp.status === 403 || resp.status === 429) {
+        stats.empty += 1;
+        quietUntil = Date.now() + EMPTY_COOLDOWN;
+        throw new Error(label + " HTTP " + resp.status + "（风控）");
+      }
+      const text = typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data || {});
+      if (resp.status !== 200) throw new Error(label + " HTTP " + resp.status);
+      if (!text.trim()) {
+        stats.empty += 1;
+        quietUntil = Date.now() + EMPTY_COOLDOWN;
+        throw new Error(label + " 空响应（上游限流）");
+      }
+      try {
+        return parseCurrentAppModel(text, epId);
+      } catch (error) {
+        lastError = error;
+        const message = String((error && error.message) || error);
+        stats.currentAppRetries = (stats.currentAppRetries || 0) + 1;
+        if (!/错误码|缺少|没有 video_list/.test(message)) throw error;
+      }
+    }
+    throw lastError || new Error("video_model 取址失败");
+  }
   // ── 签名请求（主路径）：query / header / body 与参考实现逐字段一致 ──────────────
   // legacy=false → 签名 GET video_tab（73932 播放器档）；legacy=true → 签名 POST multi_video_model（74332）。
   const signedRequest = (args) => signPlaybackRequest(args);
@@ -687,6 +813,34 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
   async function runFetch(key, options = {}) {
     const unsigned = String(process.env.HONGGUO_OFFICIAL_UNSIGNED || "") === "1";
     let lastError = null;
+    // 0.16.30 单集 video_model（currentApp 协议）。
+    // HONGGUO_CURRENT_APP=1（默认）：preload 失败后作为高优先级兜底（单集接口通常只回 720P，画质低于 preload 的 1080P）；
+    // HONGGUO_CURRENT_APP=first：放在 preload 之前先试；=0/off：完全关闭。
+    const currentAppMode = String(process.env.HONGGUO_CURRENT_APP || "1").trim().toLowerCase();
+    const currentAppOff = currentAppMode === "0" || currentAppMode === "off" || currentAppMode === "false";
+    const tryCurrentApp = async () => {
+      if (currentAppOff) return null;
+      try {
+        const model = await currentAppFetch({ epId: key, options });
+        stats.currentAppOk = (stats.currentAppOk || 0) + 1;
+        return model;
+      } catch (error) {
+        lastError = error;
+        stats.currentAppFailed = (stats.currentAppFailed || 0) + 1;
+        stats.lastCurrentAppError = String((error && error.message) || error).slice(0, 300);
+        stats.lastCurrentAppErrorAt = Date.now();
+        return null;
+      }
+    };
+    if (currentAppMode === "first") {
+      const model = await tryCurrentApp();
+      if (model) {
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return model;
+      }
+    }
     // 0) 首选 preload 通道：无需签名/设备注册，直接返回完整 video_model（全档 HEVC + CENC）。
     //    2026-12-01 起这是唯一稳定可用的取址入口，失败才继续 SDK / 旧签名链。
     try {
@@ -699,6 +853,16 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       lastError = error;
       stats.preloadFailed = (stats.preloadFailed || 0) + 1;
       stats.lastPreloadError = String((error && error.message) || error).slice(0, 300);
+    }
+    // 0.16.30 单集 video_model：默认作为 preload 之后的高优先级兜底（preload 拿到 1080P 时不会走到这里）。
+    {
+      const model = await tryCurrentApp();
+      if (model) {
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return model;
+      }
     }
     // 1) SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时继续走旧链。
     // 注意：旧链的「空正文冷却」不影响 SDK 通道——冷却只说明纯 HTTP 签名已失效，SDK 仍可能成功。

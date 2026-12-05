@@ -40,6 +40,7 @@ services:
       HONGGUO_SDK_PLAYBACK: "1"              # 1=启用官方 SDK v5 取址（1080P/720P 全档）；0=只用旧的纯 HTTP 签名链（会退化到 360P）
       HONGGUO_SDK_TIMEOUT_MS: "45000"        # 单集 SDK 取址超时（毫秒）；首次需下载约 5.4MB 官方 SDK 素材到 DATA_DIR/sdk-cache
       # HONGGUO_SDK_CONCURRENCY: "2"         # 同时运行多少个 Python 取址子进程（默认 2，Unicorn 模拟吃 CPU）
+      # HONGGUO_CURRENT_APP: "1"           # 1=preload 失败后单集 video_model 兜底（通常 720P）；first=优先单集；0=关闭
 
       # ---------- 播放通道监控 ----------
       PLAYBACK_MONITOR: "1"

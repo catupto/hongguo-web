@@ -351,9 +351,9 @@ eq(v5Once.url.startsWith(V5_BASE + "?"), true, "V5 URL 以 base + ? 开头");
 eq(v5Once.url.slice(V5_BASE.length + 1).split("&").map((p) => p.split("=")[0]).join(","),
   "aid,app_name,version_code,version_name,channel,device_platform,device_type,os_version" +
   ",update_version_code,iid,cdid,device_id,_rticket", "V5 query 参数顺序与参考实现一致");
-const v5Ticket = Number(v5Once.headers["x-ss-req-ticket"]);
-eq(Number.isSafeInteger(v5Ticket) && v5Ticket >= v5Now && v5Ticket < v5Now + 1024, true, "V5 x-ss-req-ticket 落在 [now, now+1024) 的分支窗口内");
-eq(v5Once.url.endsWith("&_rticket=" + v5Ticket), true, "V5 URL 的 _rticket 与响应头 ticket 一致");
+const v5Ticket = Number(new URL(v5Once.url).searchParams.get("_rticket"));
+eq(Number.isSafeInteger(v5Ticket) && v5Ticket >= v5Now && v5Ticket < v5Now + 1024, true, "V5 URL 的 _rticket 落在 [now, now+1024) 的分支窗口内");
+eq(v5Once.headers["x-ss-req-ticket"], undefined, "V5 不再发送 x-ss-req-ticket 头（对齐 hongguoTV 0.16.30 mobileV5）");
 eq(v5Once.headers["x-khronos"], "1762600000", "V5 x-khronos = 秒级时间戳");
 eq(v5Once.headers["x-ss-stub"], crypto.createHash("md5").update(v5Body).digest("hex").toUpperCase(), "V5 x-ss-stub = 请求体 gzip 字节 md5 的大写 hex（自洽）");
 eq(v5Once.headers["x-helios"].length > 20, true, "V5 x-helios 非空且长度合理");

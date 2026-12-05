@@ -101,7 +101,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.14.29","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false}
+{"service":"hongguo-web","ok":true,"version":"0.14.30","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false}
 ```
 
 也可以跑仓库自带的冒烟脚本（检查健康、源列表、首页、猜你喜欢、通道探针等）：
@@ -200,7 +200,7 @@ docker run -d --name hongguo-web \
 
 不用 compose 时换端口：把 `-p 8787:8787` 和 `-e PORT=8787` 一起改成同一个端口即可。
 
-想固定版本就把镜像换成 `ghcr.io/kid941005/hongguo-web:0.14.29`（Docker Hub 上同名：`docker.io/kid941005/hongguo-web:0.14.29`）。
+想固定版本就把镜像换成 `ghcr.io/kid941005/hongguo-web:0.14.30`（Docker Hub 上同名：`docker.io/kid941005/hongguo-web:0.14.30`）。
 
 ### 镜像与标签
 
@@ -236,7 +236,7 @@ docker run -d --name hongguo-web \
 | 关闭官方 SDK 取址 | environment.HONGGUO_SDK_PLAYBACK: `"0"`（不启用 Python SDK 通道，仅走旧接口与 360P 兼容通道） |
 | 允许代理内网媒体 | environment.ALLOW_PRIVATE_MEDIA: `"1"`（默认拒绝，防 SSRF） |
 | 改时区 | environment.TZ: `"Asia/Shanghai"` |
-| 固定版本 | image 改成 `ghcr.io/kid941005/hongguo-web:0.14.29`，或 Docker Hub 的 `docker.io/kid941005/hongguo-web:0.14.29` |
+| 固定版本 | image 改成 `ghcr.io/kid941005/hongguo-web:0.14.30`，或 Docker Hub 的 `docker.io/kid941005/hongguo-web:0.14.30` |
 
 ### 基础
 
@@ -259,6 +259,7 @@ docker run -d --name hongguo-web \
 | HONGGUO_DEVICE_ID | 空 | 钉死红果播放通道的匿名设备号（10–20 位纯数字）；不设时首次注册后存 DATA_DIR/device.json 长期复用 |
 | HONGGUO_INSTALL_ID | 空 | 配合 HONGGUO_DEVICE_ID 的 install id（10–20 位纯数字） |
 | HONGGUO_OFFICIAL_UNSIGNED | 空 | 1 时改用旧的「无签名 + 注册身份」取址请求；仅在上游确已关闭签名校验时使用 |
+| HONGGUO_CURRENT_APP | 1 | 官方单集 video_model 通道（hongguoTV 0.16.30 协议）：默认在 preload 失败后作为兜底（该接口通常只回 720P，画质低于 preload 的 1080P）；设为 `first` 时放在 preload 前先试，`0`/`off` 关闭 |
 | HONGGUO_HEVC_TRANSCODE | 1 | 设为 `0` 关闭 1080P（HEVC）的服务端转码：关闭后 1080P 只给原始 HEVC 直连流，设备不支持 HEVC 时会自动回落到 720P 等转码档；低配 NAS 担心 CPU 占用可关 |
 | HONGGUO_MODEL_CACHE_MAX | 512 | 官方播放模型缓存条目上限（最小 16） |
 | HONGGUO_SDK_PLAYBACK | 1 | 官方 SDK v5 取址通道开关；设为 `0` 关闭（关闭后若上游 App 接口仍空正文，会自动回落 360P 兼容通道） |
@@ -564,6 +565,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.14.30**：接入 hongguoTV 0.16.30 的单集 `video_model` 取址（`POST https://reading.snssdk.com/novel/player/video_model/v1/`，扁平 JSON + V5 签名 7.4.7.32 / `field21=369`）。默认策略是「preload 优先、单集接口兜底」：preload 取到 1080P 时不会走单集接口；preload 空正文/失败时用单集接口补 720P，仍失败才回落 360P。实测单集接口 4/4 集返回 720P HEVC + CENC 密钥，`/api/play` 转 H.264 HLS、分片 Range 206 正常；切剧/多集连续取址也通过。`HONGGUO_CURRENT_APP=first` 可改为单集优先，`0` 关闭。
 - **v0.14.29**：修复内置红果播放 503、恢复全集高清。上游 2026-11 关闭了纯 HTTP 签名取址（video_tab / multi_video_model 一律返回 200 空正文），旧链路熔断后整站只剩 `compat` 360P，而官网公开地址只覆盖每部剧前 5 集，第 6 集起直接 503。本版改用 App 预热接口 `POST /novel/player/multi_video_model/preload/v1` 取完整 `video_model`（无需签名/设备注册，实测 4 个 sinfonline 镜像可用），复用既有的 CENC 解密与 ffmpeg 转码链路，**全部集数恢复 360P/480P/540P/720P/1080P 五档**（HEVC/VVC 档由服务端转成 H.264 HLS）。实测第 1/6/20/78 集 `/api/play` 均返回多档，1080P 分片首块与 HLS init 正常，浏览器实际播放 1080x1920、7 秒内缓冲 38 秒、无报错；七猫/西饭/牛牛/星芽四源回归通过，`server/selftest.mjs` 186 assertions 通过。可用 `HONGGUO_PRELOAD=0` 关闭该通道。
 - **v0.14.28**：新增「直连优先 / 代理优先」播放线路（源菜单一键切换，默认直连优先）。第三方 JS 源的 HLS/MP4 由浏览器直接向源站 CDN 取流，NAS 只做取址与控制，能显著降低或消除远程观看的 NAS 上行；HLS 缺 CORS、MP4 防盗链、HTTPS 页面遇 HTTP 源等失败场景自动回退本站代理，内置红果始终走服务端。偏好存 `localStorage.hg_direct`，直连/代理切换会清掉旧线路的下一集预取缓存。已用七猫 HLS、西饭 MP4 逐项验证直连播放、断网模拟下的代理回退、内置红果仍走 `/api/stream`，并覆盖桌面/手机菜单布局。
 - **v0.14.27**：修复倍速看剧卡顿。① 服务端转码默认 `-preset superfast`（1080P 编码余量比 `veryfast` 多约 39%，可用 `TRANSCODE_PRESET` 覆盖），同时给 VVC 档补上 `-maxrate 2500k -bufsize 5000k`，避免转出码率失控占满带宽；② HLS 分片从 4 秒缩短到 2 秒，转码慢于播放时等待粒度更小、起播更快；③ 前端按播放倍速放大 hls.js 前向缓冲（2× 时 30→60 秒）并设置 30 秒回看缓冲；④ 倍速（>1.25×）时不再预热下一集的转码清单，只缓存 `/api/play` 响应，避免片尾前再起一个 ffmpeg 抢当前集的 CPU。 本机 8787 容器已升级到该版本（`docker compose up -d` 后 `/health` 报 `0.14.27`，状态 healthy）。
