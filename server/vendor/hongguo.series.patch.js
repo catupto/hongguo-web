@@ -185,6 +185,49 @@ async function appSeriesDetail(rawId, identityOverride) {
 }
 
 
+// ===== 本地补丁：App 浏览态完整分集目录（directory/all_items） =====
+// 2026-12 起官网详情只公开 3 条预览、video_detail/v1 对新匿名身份返回 200 空正文。
+// 上游 hongguoTV 0.16.30 的 ContentRepository.directoryEpisodes 改用浏览态签名接口
+// GET /reading/bookapi/directory/all_items/v/（普通 Signer，非播放设备身份）取得完整
+// 纯数字分集。这里复用同作用域的 hgSignedGet 与 APP_DEVICE 实现同样的只读请求。
+// Electron/部分本地 Node 构建的 OpenSSL 未编译 SM3；本补丁的浏览态签名需要 SM3，
+// 因此用项目内置的纯 JS 实现覆盖 vendor 里的 crypto.createHash('sm3')（生产 Node 22 同样适用）。
+function sm3(value) { return Buffer.from(sm3Fallback(value)); }
+
+const HG_DIRECTORY_PATH = '/reading/bookapi/directory/all_items/v/';
+const HG_DIRECTORY_HOSTS = ['api5-normal-sinfonlinea.fqnovel.com', 'api5-normal-sinfonlineb.fqnovel.com'];
+
+async function appSeriesDirectory(rawId) {
+    const id = str(rawId).replace(/^hongguo:/, '');
+    if (!/^[1-9]\d{9,29}$/.test(id)) throw new Error('INVALID_SERIES_ID');
+    let last = null;
+    for (const host of HG_DIRECTORY_HOSTS) {
+        try {
+            const data = await hgSignedGet('https://' + host + HG_DIRECTORY_PATH, {
+                ...APP_DEVICE, book_id: id, need_version: 'true',
+            });
+            if (Number(data.code) !== 0) throw new Error('DIRECTORY_REJECTED: ' + (data.message || data.code));
+            const rows = data && data.data && data.data.item_data_list;
+            if (!Array.isArray(rows)) throw new Error('DIRECTORY_EMPTY');
+            const seen = new Set();
+            const ids = [];
+            for (const row of rows) {
+                const raw = row && (row.item_id || row.vid || row.video_id);
+                const vid = typeof raw === 'string' ? raw.trim() : Number.isSafeInteger(raw) ? String(raw) : '';
+                if (!/^[1-9]\d{9,29}$/.test(vid) || seen.has(vid)) continue;
+                seen.add(vid);
+                ids.push(vid);
+            }
+            if (!ids.length) throw new Error('DIRECTORY_EMPTY');
+            return ids;
+        } catch (error) {
+            last = error;
+        }
+    }
+    throw new Error('DIRECTORY_FAILED: ' + ((last && last.message) || last));
+}
+
+
 // ===== 本地补丁：官网公开播放地址（2026-12 起官网匿名态仅前 N 集公开 v1_ 播放 id） =====
 // 背景：App 详情返回的纯数字 vid 不能用于官网 fallback-play-info（会 400），
 // 但官网详情页的 seriesDetail.vid_list 里保存着前 accessible_episode_cnt 集的不透明 v1_ id，

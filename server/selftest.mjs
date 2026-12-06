@@ -87,6 +87,7 @@ const EXPECTED_EXPORTS = [
   "appSearchPage",
   "appSeriesSeasons",
   "appSeriesDetail",
+  "appSeriesDirectory",
   "APP_DEVICE",
   "websiteSearch",
   "routerData",
@@ -147,6 +148,34 @@ ok(
   seriesProviderErr && seriesProviderErr.code
 );
 
+
+// ------------------------------------------------------ 官方完整分集目录（directory）
+
+section("官方完整分集目录（appSeriesDirectory）");
+
+ok(typeof vendor.appSeriesDirectory === "function", "本地补丁已暴露 appSeriesDirectory");
+let directoryPatchErr = null;
+try {
+  await vendor.appSeriesDirectory("abc");
+} catch (error) {
+  directoryPatchErr = error;
+}
+ok(
+  !!directoryPatchErr && /INVALID_SERIES_ID/.test(String(directoryPatchErr.message)),
+  "目录补丁拒绝非法剧 id（不联网）",
+  directoryPatchErr && String(directoryPatchErr.message)
+);
+let directoryProviderErr = null;
+try {
+  await provider.detail("abc");
+} catch (error) {
+  directoryProviderErr = error;
+}
+ok(
+  !!directoryProviderErr && directoryProviderErr.code === "BAD_INPUT",
+  "provider.detail 非法 id 归一成 BAD_INPUT",
+  directoryProviderErr && directoryProviderErr.code
+);
 // -------------------------------------------- CENC 能力守卫（快速失败，防花屏）
 
 section("CENC 能力守卫（cencInspect / CENC_UNSUPPORTED）");

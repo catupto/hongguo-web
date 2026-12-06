@@ -3,6 +3,7 @@ import path from "node:path";
 import vm from "node:vm";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import sm3Fallback from "./sign/sm3.cjs";
 import axios from "axios";
 import { fail } from "./errors.mjs";
 import { createOfficial, dataDir } from "./official.mjs";
@@ -39,6 +40,7 @@ const VENDOR_EXPORTS = [
   "appSearchPage",
   "appSeriesSeasons",
   "appSeriesDetail",
+  "appSeriesDirectory",
   "APP_DEVICE",
   "websiteSearch",
   "routerData",
@@ -76,6 +78,7 @@ export function loadVendor() {
     URL,
     URLSearchParams,
     log: () => {},
+    sm3Fallback,
     setResult: (value) => value,
     // proxy:false 是关键：宿主机配了 HTTP(S)_PROXY 时 axios 默认会走代理，
     // 上游是字节系 CDN，经代理只会拿到 403 / 空正文，表现成「播放源不可用」。
@@ -303,6 +306,20 @@ async function appSeriesDetail(rawId) {
   return task;
 }
 
+// App 浏览态完整分集目录（上游 hongguoTV 0.16.30 的 directoryEpisodes）：
+// video_detail/v1 对新匿名身份返回 200 空正文时，用普通浏览签名接口拿完整纯数字分集。
+const directoryCache = new Map();
+async function appSeriesDirectory(rawId) {
+  const id = String(rawId == null ? "" : rawId).replace(/^hongguo:/, "");
+  if (!/^[1-9]\d{9,29}$/.test(id)) throw fail("BAD_INPUT", "剧集 id 无效");
+  const cached = directoryCache.get(id);
+  if (cached && Date.now() - cached.at < DETAIL_TTL) return cached.ids;
+  const ids = await api.appSeriesDirectory(id);
+  directoryCache.set(id, { at: Date.now(), ids });
+  while (directoryCache.size > 300) directoryCache.delete(directoryCache.keys().next().value);
+  return ids;
+}
+
 const SITE = "https://hongguoduanju.com";
 const card = (row) => ({
   id: String(row.url),
@@ -469,50 +486,97 @@ export const provider = {
   seriesSeasons,
 
   async detail(id) {
-    // App 通道优先：完整分集、纯数字 vid（可直接被官方播放通道使用）。
-    let appDetail = null;
-    let appError = null;
-    try {
-      appDetail = await appSeriesDetail(String(id));
-    } catch (error) {
-      appError = error;
-    }
-    if (appDetail && Array.isArray(appDetail.episodes) && appDetail.episodes.length) {
-      const episodes = appDetail.episodes.map((ep, index) => ({
-        id: String(ep.id),
-        title: ep.title || `第 ${index + 1} 集`,
-        number: Number(ep.number) || index + 1,
+    const sid = String(id == null ? "" : id).replace(/^hongguo:/, "");
+    if (!/^[1-9]\d{9,29}$/.test(sid)) throw fail("BAD_INPUT", "剧集 id 无效");
+    const buildEpisodes = (ids) =>
+      Array.from(ids, (vid, index) => ({
+        id: String(vid),
+        title: `第 ${index + 1} 集`,
+        number: index + 1,
       }));
-      if (episodes.some((e) => !e.id) || new Set(episodes.map((e) => e.id)).size !== episodes.length)
-        throw new Error("分集数据异常");
-      // 顺手记录官网公开的前 N 集 v1_ 播放 id（失败不影响详情返回）。
-      await rememberWebEpisodes(String(id), episodes);
-      const total = Number(appDetail.episode_count) || episodes.length;
+    const checkEpisodes = (episodes) => {
+      if (
+        !episodes.length ||
+        episodes.some((e) => !e.id) ||
+        new Set(episodes.map((e) => e.id)).size !== episodes.length
+      )
+        throw fail("SERVER_ERROR", "分集数据异常");
+      return episodes;
+    };
+    // 官网详情页仍提供标题/封面等元数据（匿名态只剩 3 条不透明 v1_ 预览，不能当分集）。
+    // 与 App 浏览态目录并行抓取；任一失败都不影响另一条通道出结果。
+    const [directoryResult, seriesResult] = await Promise.allSettled([
+      appSeriesDirectory(sid),
+      api.routerData(`${SITE}/detail?series_id=${sid}`),
+    ]);
+    const directoryIds = directoryResult.status === "fulfilled" ? directoryResult.value : null;
+    const directoryError = directoryResult.status === "rejected" ? directoryResult.reason : null;
+    const series =
+      (seriesResult.status === "fulfilled" &&
+        seriesResult.value?.loaderData?.detail_page?.seriesDetail) ||
+      null;
+    // 第一优先：App 浏览态完整目录（普通签名，不依赖播放设备；返回完整纯数字 id）。
+    if (directoryIds && directoryIds.length) {
+      const episodes = checkEpisodes(buildEpisodes(directoryIds));
+      await rememberWebEpisodes(sid, episodes);
+      if (series) return { ...card(api.itemToCard(series)), id: sid, episodes };
       return {
-        id: String(id),
-        title: appDetail.title || "",
-        cover: appDetail.cover || "",
-        description: appDetail.description || "",
-        badge: total ? `全${total}集` : "",
+        id: sid,
+        title: "",
+        cover: "",
+        description: "",
+        badge: `全${episodes.length}集`,
         tags: "",
         episodes,
       };
     }
-    // 官网兜底：匿名态通常只有前 5 集，且 id 为不透明的 v1_ 字符串。
-    const data = await api.routerData(`${SITE}/detail?series_id=${id}`);
-    const series = data?.loaderData?.detail_page?.seriesDetail;
-    if (!series || !Array.isArray(series.vid_list) || !series.vid_list.length) {
-      if (appError) throw new Error(`分集数据异常：${String((appError && appError.message) || appError)}`);
-      throw new Error("剧集不存在或分集暂不可用");
+    // 第二优先：App video_detail（可能给出更完整元数据；新匿名身份常返回 200 空正文）。
+    let appError = null;
+    try {
+      const appDetail = await appSeriesDetail(sid);
+      if (appDetail && Array.isArray(appDetail.episodes) && appDetail.episodes.length) {
+        const episodes = appDetail.episodes.map((ep, index) => ({
+          id: String(ep.id),
+          title: ep.title || `第 ${index + 1} 集`,
+          number: Number(ep.number) || index + 1,
+        }));
+        checkEpisodes(episodes);
+        await rememberWebEpisodes(sid, episodes);
+        const total = Number(appDetail.episode_count) || episodes.length;
+        return {
+          id: sid,
+          title: appDetail.title || "",
+          cover: appDetail.cover || "",
+          description: appDetail.description || "",
+          badge: total ? `全${total}集` : "",
+          tags: "",
+          episodes,
+        };
+      }
+    } catch (error) {
+      appError = error;
     }
-    const episodes = Array.from(series.vid_list, (vid, index) => ({
-      id: String(vid),
-      title: `第 ${index + 1} 集`,
-      number: index + 1,
-    }));
-    if (episodes.some((e) => !e.id) || new Set(episodes.map((e) => e.id)).size !== episodes.length)
-      throw new Error("分集数据异常");
-    return { ...card(api.itemToCard(series)), id, episodes };
+    // 最后兜底：官网匿名 vid_list（通常只剩前几集）。
+    const sourceIds = series && Array.isArray(series.vid_list) ? series.vid_list : [];
+    if (sourceIds.length) {
+      const episodes = checkEpisodes(buildEpisodes(sourceIds));
+      if (series) return { ...card(api.itemToCard(series)), id: sid, episodes };
+      return {
+        id: sid,
+        title: "",
+        cover: "",
+        description: "",
+        badge: `全${episodes.length}集`,
+        tags: "",
+        episodes,
+      };
+    }
+    const detailMessage =
+      (directoryError && directoryError.message) || (appError && appError.message);
+    throw fail(
+      "SERVER_ERROR",
+      `分集数据异常${detailMessage ? "：" + String(detailMessage) : ""}`
+    );
   },
   async recommendPool() {
     if (recommendPool && Date.now() - recommendPoolAt < RECOMMEND_TTL) return recommendPool;
