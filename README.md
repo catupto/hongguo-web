@@ -56,7 +56,7 @@
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，跨设备同步（SQLite） |
 | 界面 | 深色 / 浅色 / 跟随设备三档主题、响应式、手机端菜单抽屉、PWA |
 | 运维 | /health、/api/metrics、/api/alerts、缓存清理、访问日志、Webhook 告警、播放通道探针 |
-| 质量 | server/selftest.mjs 离线自测（230 断言），CI 构建镜像前先跑；发布冒烟脚本 |
+| 质量 | server/selftest.mjs 离线自测（241 断言），CI 构建镜像前先跑；发布冒烟脚本 |
 
 ## 截图
 
@@ -259,7 +259,7 @@ docker run -d --name hongguo-web \
 | HONGGUO_DEVICE_ID | 空 | 钉死红果播放通道的匿名设备号（10–20 位纯数字）；不设时首次注册后存 DATA_DIR/device.json 长期复用 |
 | HONGGUO_INSTALL_ID | 空 | 配合 HONGGUO_DEVICE_ID 的 install id（10–20 位纯数字） |
 | HONGGUO_OFFICIAL_UNSIGNED | 空 | 1 时改用旧的「无签名 + 注册身份」取址请求；仅在上游确已关闭签名校验时使用 |
-| HONGGUO_CURRENT_APP | 1 | 官方单集 video_model 通道（hongguoTV 0.16.30 协议）：默认顺序 preload → SDK（1080P）→ 单集（720P 兜底）→ 旧链；该接口通常只回 720P，画质低于 SDK/preload 的 1080P；设为 `first` 时放在 preload 前先试，`0`/`off` 关闭 |
+| HONGGUO_CURRENT_APP | 1 | 官方 currentApp 协议通道（hongguoTV 0.16.30）：默认顺序 preload → SDK（1080P）→ video_tab（1080P）→ 单集 video_model（720P 兜底）→ 旧链；video_tab 与单集共用 7.4.7.32 设备档，前者可取 360P–1080P 全档，后者通常只回 720P；设为 `first` 时把单集提到 preload 前先试，`0`/`off` 同时关闭 video_tab 与单集 |
 | HONGGUO_HEVC_TRANSCODE | 1 | 设为 `0` 关闭 1080P（HEVC）的服务端转码：关闭后 1080P 只给原始 HEVC 直连流，设备不支持 HEVC 时会自动回落到 720P 等转码档；低配 NAS 担心 CPU 占用可关 |
 | HONGGUO_MODEL_CACHE_MAX | 512 | 官方播放模型缓存条目上限（最小 16） |
 | HONGGUO_SDK_PLAYBACK | 1 | 官方 SDK v5 取址通道开关；设为 `0` 关闭（关闭后若上游 App 接口仍空正文，会自动回落 360P 兼容通道） |
@@ -553,9 +553,9 @@ hongguo-web/
 - **同时播放上限**：内置红果解密流默认 6 路并发（MAX_STREAMS 可调）；同一集同一档位多人同时点开只取址一次。
 - **红果档位与编码**：360P 是 H.264；1080P 是 HEVC、360P–720P 中间档是 H.266/VVC，浏览器都没有解码器，只有服务端装了 ffmpeg 7.1+ 才转成 H.264 HLS（1080P 转码可用 `HONGGUO_HEVC_TRANSCODE=0` 关闭，关闭后 1080P 只给 HEVC 直连，设备不支持则回落低档）。转码默认 `-preset superfast`（可用 `TRANSCODE_PRESET` 覆盖），本机 1080P 约 12× 实时、低配 NAS 会低不少；并发多了会排队，排队等不到会返回 503 并让前端原档重试。倍速播放时前端会按倍速放大 HLS 前向缓冲，并暂停「下一集转码预热」，避免 2× 时转码抢 CPU 造成卡顿。
 - **红果加密格式**：只支持 CENC（AES-128-CTR）、每样本 8 字节 IV、无 subsample、moov 前置的非分片 MP4；上游若改格式会返回 CENC_UNSUPPORTED，而不是花屏。
-- **官方取址（旧 HTTP 签名链）会被限流**：2026-11 起纯 HTTP 签名对匿名设备返回 200 空正文；本服务优先走官方 SDK v5 通道（需要 Python3 + unicorn + pycryptodome，官方镜像已内置），SDK 失败才走单集 currentApp / 旧链；单集与旧链的空正文 / 403 / 429 会进入冷却并回落 360P。
+- **官方取址（旧 HTTP 签名链）会被限流**：2026-11 起部分纯 HTTP 签名链路对匿名设备返回 200 空正文；本服务优先走官方 SDK v5 通道（需要 Python3 + unicorn + pycryptodome，官方镜像已内置），SDK 失败再走 currentApp 的 video_tab GET（可取 1080P）与单集 POST（720P 兜底），最后才是旧链。video_tab 的空正文不写全局冷却，仍会继续尝试单集 POST；单集与旧链的空正文 / 403 / 429 会进入冷却并回落 360P。
 - **SDK 首次取址较慢**：第一次播放要下载约 5.4MB 官方 SDK 素材到 `DATA_DIR/sdk-cache`，约多花 3–5 秒；之后每集取址 1.5–3 秒。缓存被删除后会重新下载。
-- **Windows Docker Desktop 取址限制**：部分 Windows Docker Desktop（WSL2 NAT）环境无法完成到 `log.snssdk.com` 的 TLS 握手，首次 SDK 设备注册会失败，表现为只能 360P；Linux/NAS 原生 Docker 无此问题。可把一份可用实例的 `sdk-cache/device.json`（以及同目录的 `libmetasec_ml.so`、`sdk-app-config.encoded`）复制到 `DATA_DIR/sdk-cache` 后重启；本项目本机 8787 即用此法恢复 1080P。
+- **Windows Docker Desktop 取址限制**：部分 Windows Docker Desktop（WSL2 NAT）环境无法完成到 `log.snssdk.com` 的 TLS 握手，首次 SDK 设备注册会失败；v0.14.35 起会自动改走 currentApp 的 video_tab GET，仍可拿 1080P，通常无需再处理。若仍想恢复 SDK 通道，可把一份可用实例的 `sdk-cache/device.json`（以及同目录的 `libmetasec_ml.so`、`sdk-app-config.encoded`）复制到 `DATA_DIR/sdk-cache` 后重启。
 - **替代源依赖同名剧**：按标题相似度跨源匹配；红果独播剧、译名差异大的剧通常找不到候选。
 - **账号数据库**：DATA_DIR/hongguo.db；必须挂到本地目录，备份直接拷这个文件（建议先停容器）。
 - **PWA**：Service Worker 只在 https:// 或 http://localhost 启用；局域网纯 HTTP 可用但没有离线缓存、不能安装。
@@ -569,6 +569,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.14.35**：修复「内置红果只有 720P」。preload 接口返回 200 空正文、SDK 通道不可用（如 Windows Docker 的 `log.snssdk.com` 注册失败）时，原顺序只能落到单集 `video_model` 的 720P。本版参照 hongguoTV 0.16.30 的 `addPreferredQuality`，新增 currentApp 协议的 `GET /reading/bookapi/video_tab/multi_video_model/v1/`：复用 74732 / 7.4.7.32 / 25053RT47C / Android 16 设备档与 V5 无正文签名，在 SDK 之后、单集 POST 之前取 360P–1080P 全档；video_tab 空正文不写全局冷却，仍会回落单集 720P。实测 3 部剧 9 集全部返回 1080P HEVC，`/api/play` 输出 `/api/tc/<id>/1080p/index.m3u8`，清单 200、分片 Range 206，`/api/alerts/check` 保持 status ok / channel official；selftest 241 assertions 通过。
 - **v0.14.34**：修复「红果官网播放通道异常，已回落到备用通道」。上游官网详情自 2026-11-27 起只公开 3 条不透明 v1_ 预览分集，App video_detail 对新匿名设备又常返回 200 空正文，导致详情只剩 3 集、官方高清取址链路全部不认、监控探针回落 360P 并持续告警。本版参照 hongguoTV 0.16.30 新增 App 浏览态完整分集目录接口（GET /reading/bookapi/directory/all_items/v/，普通 SM3 浏览签名，api5-normal-sinfonlinea/b 双主机），详情改为「目录优先、video_detail 兜底、官网预览最后兜底」，恢复完整纯数字分集；同时补了纯 JS SM3 覆盖以兼容未编译 SM3 的本地 Node/Electron。实测首页 8 部剧 69–93 集全量返回，首/末集 /api/play 均 720P，/api/alerts/check 立即回到 status ok / channel official；selftest 230 assertions 通过。
 - **v0.14.33**：手机播放器提示条避让底部工具条：全屏播放时 Toast 抬到工具条上方，不再遮住「清晰度 / 下一集 / 关闭」；320px 窄屏也有 9px 以上间隙。无功能变更。
 - **v0.14.32**：修复 GitHub 多个 issue。① #4 服务端转码新增硬件编码：`TRANSCODE_ENCODER=x264|qsv|vaapi|auto`，QSV/VAAPI 不可用时自动回退 libx264，`/health` 增加 `transcodeEncoder`/`transcodeEncoderDetail`；compose 可按需挂载 `/dev/dri`。② #8 修复自动连播一次跳两集：换集期间锁住旧 video 的片尾事件，新地址挂上后才解锁。③ #13 改善高倍速下一集读秒：倍速下把转码预热延后到距片尾约 10 个媒体秒，既避免过早抢当前集 CPU，又能赶上切集。④ #12 手机播放器改为整屏窗口，视频占满可用高度、工具条移到画面下方，下一集/关闭在拇指可达的位置。⑤ #6/#7 复核下一集从 0 秒播放与 EVENT 渐进清单逻辑均正常。selftest 227 assertions 通过。

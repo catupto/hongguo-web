@@ -89,11 +89,15 @@ export function officialFetchPlan({ currentAppMode = "1", sdkAvailable = false, 
   const first = mode === "first";
   const coolingNow = Boolean(cooling);
   const currentApp = !off && !coolingNow;
+  // video_tab GET 与单集 POST 共用 currentApp 开关与冷却：前者能取 1080P，后者通常只有 720P。
+  const currentAppTab = currentApp;
   const order = [];
   if (first && currentApp) order.push("currentApp");
   order.push("preload");
   if (sdkAvailable) order.push("sdk");
+  if (!first && currentAppTab) order.push("currentAppTab");
   if (!first && currentApp) order.push("currentApp");
+  if (first && currentAppTab) order.push("currentAppTab");
   if (!coolingNow) order.push("signed");
   return {
     mode,
@@ -103,6 +107,7 @@ export function officialFetchPlan({ currentAppMode = "1", sdkAvailable = false, 
     sdk: Boolean(sdkAvailable),
     firstCurrentApp: first && currentApp,
     currentApp,
+    currentAppTab,
     signed: !coolingNow,
     order,
   };
@@ -127,6 +132,17 @@ const CURRENT_APP_DEVICE = {
   host_abi: "arm64-v8a",
 };
 const CURRENT_APP_UA = "okhttp/4.12.0";
+// currentApp 协议的 video_tab GET：与单集 POST 共用 7.4.7.32 设备档，但走播放器 GET。
+// 上游 0.16.30 的 addPreferredQuality 用它把「单集 POST 只有 720P」补到 1080P。
+const CURRENT_APP_TAB_HOSTS = [
+  "api5-normal-sinfonlineb.fqnovel.com",
+  "api5-normal-hl.fqnovel.com",
+  "api5-normal-lf.fqnovel.com",
+];
+const CURRENT_APP_TAB_PATH = "/reading/bookapi/video_tab/multi_video_model/v1/";
+const CURRENT_APP_TAB_UA =
+  "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; " +
+  "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
 const signPlaybackV5 = v5.signPlaybackV5;
 
 // 空响应后的全局冷却：这段时间内不再打上游，直接让调用方回落 360P 兼容通道。
@@ -354,6 +370,9 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     currentAppRetries: 0,
     currentAppRisk: 0,
     currentAppHttp: 0,
+    currentAppTabOk: 0,
+    currentAppTabFailed: 0,
+    lastCurrentAppTabError: "",
   };
   // 空响应后的全局冷却截止时间（见 EMPTY_COOLDOWN）。
   let quietUntil = 0;
@@ -720,6 +739,86 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
     return parseTabModel(text, epId);
   }
 
+  // currentApp 协议的无正文 GET video_tab（0.16.30 addPreferredQuality 通道）：
+  // 单集 POST /novel/player/video_model/v1/ 通常只给 720P，而 video_tab GET 在
+  // 同一份 7.4.7.32 设备身份下仍返回 360P–1080P 全档。签名同样走 V5，
+  // query 用 currentApp 设备档（74732 / 7.4.7.32 / 25053RT47C / Android 16）。
+  // 空正文/403 不写全局冷却：这个接口失败不代表单集 POST 也失败，必须保留 720P 兜底。
+  async function currentAppTabFetch({ epId, options = {} } = {}) {
+    if (!/^[1-9]\d{9,29}$/.test(String(epId))) return null;
+    if (Date.now() < quietUntil) return null;
+    const identity = await getPlayIdentity(Boolean(options.freshIdentity));
+    const hosts = Array.isArray(options.currentAppHosts) && options.currentAppHosts.length
+      ? options.currentAppHosts
+      : CURRENT_APP_TAB_HOSTS;
+    let lastError = null;
+    for (const host of hosts) {
+      try {
+        const signed = signPlaybackV5({
+          base: "https://" + host + CURRENT_APP_TAB_PATH,
+          values: {
+            ...CURRENT_APP_DEVICE,
+            iid: String(identity.iid),
+            cdid: String(identity.cdid || ""),
+            device_id: String(identity.device_id),
+            video_id: String(epId),
+            video_id_type: "0",
+            device_level: "1",
+            need_all_video_definition: "1",
+            need_mp4_align: "0",
+            use_os_player: "0",
+            video_platform: "1024",
+            source: "0",
+            from_video_id: "",
+          },
+          body: null,
+          now: Date.now(),
+        });
+        stats.requests += 1;
+        stats.signed += 1;
+        const resp = await axios.request({
+          url: signed.url,
+          method: "get",
+          headers: {
+            ...signed.headers,
+            "User-Agent": CURRENT_APP_TAB_UA,
+            Accept: "application/json; charset=utf-8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+          },
+          timeout: MODEL_TIMEOUT,
+          responseType: "text",
+          maxBodyLength: Infinity,
+          maxContentLength: Infinity,
+          validateStatus: () => true,
+        });
+        if (resp.status === 403 || resp.status === 429) {
+          const error = new Error("video_tab(currentApp) HTTP " + resp.status + "（风控）");
+          error.code = "CURRENT_APP_TAB_RISK";
+          throw error;
+        }
+        const text = typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data || {});
+        if (resp.status !== 200) {
+          const error = new Error("video_tab(currentApp) HTTP " + resp.status);
+          error.code = "CURRENT_APP_TAB_HTTP";
+          throw error;
+        }
+        if (!text.trim()) {
+          const error = new Error("video_tab(currentApp) 空响应（上游限流）");
+          error.code = "CURRENT_APP_TAB_EMPTY";
+          throw error;
+        }
+        return parseTabModel(text, epId);
+      } catch (error) {
+        lastError = error;
+        const code = error && error.code;
+        // 403/429 或空正文说明出口 IP 已被风控，换主机没有意义；网络/5xx 可以换路。
+        // 空正文不写全局冷却（避免挡住单集 POST 的 720P 兜底），但也不在三台主机上重复打。
+        if (code === "CURRENT_APP_TAB_RISK" || code === "CURRENT_APP_TAB_EMPTY") break;
+      }
+    }
+    throw lastError || new Error("video_tab(currentApp) 取址失败");
+  }
+
   async function signedFetch({ epId, legacy, options = {} }) {
     const identity = await getPlayIdentity(Boolean(options.freshIdentity));
     const ticket = typeof options.ticket === "number" ? options.ticket : Date.now();
@@ -942,6 +1041,22 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         return null;
       }
     };
+    // currentApp 协议的 video_tab GET：同一设备身份下可取 1080P，优先于只有 720P 的单集 POST。
+    let currentAppTabTried = false;
+    const tryCurrentAppTab = async () => {
+      if (!plan.currentAppTab || currentAppTabTried) return null;
+      currentAppTabTried = true;
+      try {
+        const model = await currentAppTabFetch({ epId: key, options });
+        if (!model) return null;
+        stats.currentAppTabOk = (stats.currentAppTabOk || 0) + 1;
+        return model;
+      } catch (error) {
+        stats.currentAppTabFailed = (stats.currentAppTabFailed || 0) + 1;
+        stats.lastCurrentAppTabError = String((error && error.message) || error).slice(0, 300);
+        return null;
+      }
+    };
     if (plan.firstCurrentApp) {
       const model = await tryCurrentApp();
       if (model) {
@@ -978,6 +1093,16 @@ export function createOfficial({ register, deriveContentKey, devices, sdk } = {}
         stats.sdkFailed = (stats.sdkFailed || 0) + 1;
         stats.lastSdkError = String((error && error.message) || error).slice(0, 300);
         stats.lastSdkErrorAt = Date.now();
+      }
+    }
+    // 1.5) currentApp 协议的 video_tab GET：同一身份下通常有 1080P，优先于单集 POST。
+    {
+      const model = await tryCurrentAppTab();
+      if (model) {
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return model;
       }
     }
     // 2) 单集 video_model：只作为 SDK 之后的高优先级兜底（通常 720P，低于 SDK 的 1080P）。

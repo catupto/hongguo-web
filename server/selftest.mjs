@@ -402,22 +402,25 @@ eq(v5Rejected, true, "V5 缺少 cdid 时拒绝签名");
 section("官方取址计划（officialFetchPlan）");
 
 const planDefault = officialFetchPlan({ currentAppMode: "1", sdkAvailable: true });
-eq(planDefault.order.join(","), "preload,sdk,currentApp,signed", "默认顺序 preload → SDK → currentApp → 旧签名链");
+eq(planDefault.order.join(","), "preload,sdk,currentAppTab,currentApp,signed", "默认顺序 preload → SDK → video_tab(1080P) → currentApp(720P) → 旧签名链");
 eq(planDefault.firstCurrentApp, false, "默认不把 currentApp 提前");
 eq(planDefault.currentApp, true, "默认启用 currentApp");
+eq(planDefault.currentAppTab, true, "默认启用 currentApp 的 video_tab（1080P）");
 eq(planDefault.signed, true, "默认保留旧签名链");
 
 const planFirst = officialFetchPlan({ currentAppMode: "first", sdkAvailable: true });
-eq(planFirst.order.join(","), "currentApp,preload,sdk,signed", "first 模式 currentApp 提前，且只出现一次");
+eq(planFirst.order.join(","), "currentApp,preload,sdk,currentAppTab,signed", "first 模式 currentApp 提前，video_tab 仍在 SDK 之后");
 eq(planFirst.firstCurrentApp, true, "first 模式标记提前");
 
 const planOff = officialFetchPlan({ currentAppMode: "off", sdkAvailable: true });
 eq(planOff.order.join(","), "preload,sdk,signed", "off 模式完全移除 currentApp");
 eq(planOff.currentApp, false, "off 模式 currentApp=false");
+eq(planOff.currentAppTab, false, "off 模式 currentAppTab=false");
 
 const planCooling = officialFetchPlan({ currentAppMode: "1", sdkAvailable: true, cooling: true });
 eq(planCooling.order.join(","), "preload,sdk", "冷却期只保留 preload 与 SDK");
 eq(planCooling.currentApp, false, "冷却期跳过 currentApp");
+eq(planCooling.currentAppTab, false, "冷却期跳过 currentAppTab");
 eq(planCooling.signed, false, "冷却期跳过旧签名链");
 
 
@@ -776,6 +779,64 @@ try {
     eq(info.tiers[0].height, 1080, "SDK 成功时返回 1080P，而不是 currentApp 的 720P");
     eq(currentAppCalls, 0, "SDK 成功时 currentApp 一次都不打");
     eq(official.stats.currentAppOk, 0, "SDK 成功时 currentAppOk 保持 0");
+  }
+
+  // 1.5) SDK 失败后优先走 currentApp 的 video_tab GET（可拿 1080P），不应先打单集 POST。
+  {
+    const sdkCalls = [];
+    let tabCalls = 0;
+    let currentAppCalls = 0;
+    useAdapter((config) => {
+      const url = String(config.url || "");
+      if (url.includes("/preload/v1")) return { status: 500 };
+      if (url.includes("/reading/bookapi/video_tab/multi_video_model/v1/")) {
+        tabCalls += 1;
+        return {
+          status: 200,
+          data: JSON.stringify({
+            code: 0,
+            data: { video_model_data: { [BEHAVIOR_EP]: { video_model: modelOf(1080) } } },
+          }),
+        };
+      }
+      if (url.includes("/novel/player/video_model/v1/")) {
+        currentAppCalls += 1;
+        return { status: 200, data: JSON.stringify({ code: 0, data: { video_model: modelOf(720) } }) };
+      }
+      return { status: 500 };
+    });
+    const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
+    const info = await official.info(BEHAVIOR_EP);
+    eq(info.tiers[0].height, 1080, "SDK 失败后 video_tab 返回 1080P，而不是 720P");
+    eq(tabCalls, 1, "video_tab 只打一次");
+    eq(currentAppCalls, 0, "video_tab 成功时不再打单集 POST");
+    eq(official.stats.currentAppTabOk, 1, "video_tab 成功计入 currentAppTabOk");
+  }
+
+  // 1.6) video_tab 空正文不写全局冷却，仍应回落到单集 POST 的 720P。
+  {
+    const sdkCalls = [];
+    let tabCalls = 0;
+    let currentAppCalls = 0;
+    useAdapter((config) => {
+      const url = String(config.url || "");
+      if (url.includes("/preload/v1")) return { status: 500 };
+      if (url.includes("/reading/bookapi/video_tab/multi_video_model/v1/")) {
+        tabCalls += 1;
+        return { status: 200, data: "" };
+      }
+      if (url.includes("/novel/player/video_model/v1/")) {
+        currentAppCalls += 1;
+        return { status: 200, data: JSON.stringify({ code: 0, data: { video_model: modelOf(720) } }) };
+      }
+      return { status: 500 };
+    });
+    const { official } = makeOfficial(fakeSdk(modelOf(1080), sdkCalls, true));
+    const info = await official.info(BEHAVIOR_EP);
+    eq(info.tiers[0].height, 720, "video_tab 空正文后回落到单集 POST 的 720P");
+    eq(tabCalls, 1, "video_tab 失败只打一次");
+    eq(currentAppCalls, 1, "video_tab 空正文后仍会打单集 POST");
+    eq(official.stats.currentAppTabFailed, 1, "video_tab 失败计入 currentAppTabFailed");
   }
 
   // 2) SDK 失败后 currentApp 兜底；两次取址复用同一身份（P1 注册风暴）。
