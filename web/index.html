@@ -123,27 +123,104 @@
 
 <div id="player" class="player hidden">
   <div class="player-inner">
-    <div class="player-bar">
-      <span id="pTitle" class="ptitle"></span>
-      <div class="pactions">
-        <span id="resBadge" class="resbadge hidden" title="当前播放分辨率"></span>
-        <button id="btnRate" class="btn ghost" title="播放倍速（点击切换，快捷键 , 减速 / . 加速；会记住你的选择）">1.0×</button>
-        <button id="btnAutoNext" class="btn ghost" aria-pressed="true" title="自动连播：开启时一集播完自动接下一集，关闭后播完停在当前集（会记住你的选择）">连播 开</button>
-        <div class="qwrap">
-          <button id="btnQuality" class="btn ghost" title="清晰度 / 当前分辨率">清晰度 自动</button>
-          <div id="qualityMenu" class="qmenu hidden"></div>
+    <div id="pBackdrop" class="p-backdrop" aria-hidden="true"></div>
+    <div id="pStage" class="p-stage">
+      <video id="video" playsinline preload="metadata"></video>
+      <div class="p-ui">
+        <div class="p-top">
+          <div class="p-heading">
+            <span id="pTitle" class="ptitle"></span>
+            <span id="pMeta" class="pmeta"></span>
+          </div>
+          <div class="p-top-right">
+            <span id="resBadge" class="resbadge hidden" title="当前播放分辨率"></span>
+            <button id="btnClosePlayer" class="p-icon-btn p-close" type="button" title="关闭播放器（Esc）" aria-label="关闭播放器">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
         </div>
-        <button id="btnFull" class="btn ghost" title="全屏（快捷键 F）">全屏</button>
-        <button id="btnNext" class="btn ghost" title="下一集（快捷键 N）">下一集</button>
-        <button id="btnClosePlayer" class="btn ghost" title="关闭播放器（快捷键 Esc 退出全屏）">关闭 ✕</button>
+        <button id="btnCenterPlay" class="p-center" type="button" title="播放 / 暂停（空格）" aria-label="播放 / 暂停">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5.2v13.6c0 .8.9 1.3 1.6.9l10.2-6.8c.6-.4.6-1.4 0-1.8L9.6 4.3C8.9 3.9 8 4.4 8 5.2z" fill="currentColor"/></svg>
+        </button>
+        <div id="pLoading" class="p-loading hidden" aria-live="polite"><span class="p-spinner" aria-hidden="true"></span><span id="pLoadingText">正在加载…</span></div>
+        <div id="playerError" class="player-error hidden">
+          <span id="playerErrorText"></span>
+          <div class="p-error-actions">
+            <button id="btnPlayerRetry" class="btn ghost mini" type="button">重试</button>
+            <button id="btnPlayerSwitch" class="btn mini" type="button">换数据源</button>
+            <button id="btnPlayerFallback" class="btn mini hidden" type="button"></button>
+          </div>
+        </div>
+        <div class="p-bottom">
+          <div class="p-timeline">
+            <div id="pProgress" class="p-progress" role="slider" tabindex="0" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="p-track">
+                <div id="pBuffer" class="p-buffer"></div>
+                <div id="pPlayed" class="p-played"><span class="p-knob"></span></div>
+              </div>
+            </div>
+            <div class="p-time"><span id="pCur">00:00</span><span class="p-sep">/</span><span id="pDur">00:00</span></div>
+          </div>
+          <div class="p-bar">
+            <div class="p-left">
+              <button id="btnPlayToggle" class="p-icon-btn" type="button" title="播放 / 暂停（空格）" aria-label="播放 / 暂停">
+                <svg class="p-ico p-ico-play" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5.2v13.6c0 .8.9 1.3 1.6.9l10.2-6.8c.6-.4.6-1.4 0-1.8L9.6 4.3C8.9 3.9 8 4.4 8 5.2z" fill="currentColor"/></svg>
+                <svg class="p-ico p-ico-pause" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor"/></svg>
+              </button>
+              <button id="btnBack10" class="p-icon-btn p-skip" type="button" title="后退 10 秒（←）" aria-label="后退 10 秒">
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5V2L6 7l6 5V9a5 5 0 1 1-5 5H5a7 7 0 1 0 7-9z" fill="currentColor"/></svg><span class="p-skip-num">10</span>
+              </button>
+              <button id="btnFwd10" class="p-icon-btn p-skip" type="button" title="前进 10 秒（→）" aria-label="前进 10 秒">
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5V2l6 5-6 5V9a5 5 0 1 1 5 5h2a7 7 0 1 0-7-9z" fill="currentColor"/></svg><span class="p-skip-num">10</span>
+              </button>
+              <div class="p-vol">
+                <button id="btnMute" class="p-icon-btn" type="button" title="静音（M）" aria-label="静音">
+                  <svg class="p-ico p-ico-vol" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  <svg class="p-ico p-ico-muted" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 9.5l5 5m0-5l-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                </button>
+                <input id="pVolume" class="p-volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="音量" />
+              </div>
+            </div>
+            <div class="p-right">
+              <div class="p-ratewrap">
+                <button id="btnRate" class="p-pill" type="button" title="播放倍速（点击选择，快捷键 , / .）">1.0×</button>
+                <div id="rateMenu" class="p-menu hidden" role="menu" aria-label="播放倍速">
+                  <div class="p-menu-title">播放速度</div>
+                  <div class="p-rate-list">
+                    <button type="button" class="p-rateopt" data-rate="0.5">0.5×</button>
+                    <button type="button" class="p-rateopt" data-rate="0.75">0.75×</button>
+                    <button type="button" class="p-rateopt" data-rate="1">1.0×</button>
+                    <button type="button" class="p-rateopt" data-rate="1.25">1.25×</button>
+                    <button type="button" class="p-rateopt" data-rate="1.5">1.5×</button>
+                    <button type="button" class="p-rateopt" data-rate="2">2.0×</button>
+                  </div>
+                </div>
+              </div>
+              <div class="qwrap">
+                <button id="btnQuality" class="p-pill" type="button" title="清晰度 / 当前分辨率">自动</button>
+                <div id="qualityMenu" class="qmenu hidden"></div>
+              </div>
+              <button id="btnEpisodes" class="p-pill" type="button" title="选集">
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h2v2H4zM8 6h12v2H8zM4 11h2v2H4zM8 11h12v2H8zM4 16h2v2H4zM8 16h12v2H8z" fill="currentColor"/></svg><span>选集</span>
+              </button>
+              <button id="btnAutoNext" class="p-pill" type="button" aria-pressed="true" title="自动连播：开启时一集播完自动接下一集，关闭后播完停在当前集（会记住你的选择）">连播 开</button>
+              <button id="btnNext" class="p-pill" type="button" title="下一集（快捷键 N）">
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 5l9 7-9 7V5zm10 0h2v14h-2z" fill="currentColor"/></svg><span>下一集</span>
+              </button>
+              <button id="btnFull" class="p-pill" type="button" title="全屏（快捷键 F）">全屏</button>
+            </div>
+          </div>
+        </div>
+        <div id="pEpisodePanel" class="p-drawer" aria-hidden="true">
+          <div class="p-drawer-head">
+            <div class="p-drawer-title"><b>选集</b><span id="pEpMeta"></span></div>
+            <button id="btnEpClose" class="p-icon-btn p-drawer-close" type="button" title="收起选集" aria-label="收起选集">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <div id="pEpList" class="p-eplist"></div>
+        </div>
       </div>
-    </div>
-    <video id="video" controls playsinline preload="metadata"></video>
-    <div id="playerError" class="player-error hidden">
-      <span id="playerErrorText"></span>
-      <button id="btnPlayerRetry" class="btn ghost mini" type="button">重试</button>
-      <button id="btnPlayerSwitch" class="btn mini" type="button">换数据源</button>
-      <button id="btnPlayerFallback" class="btn mini hidden" type="button"></button>
     </div>
     <div class="phint">空格 播放/暂停 · ←/→ 快退/快进 5s · ↑/↓ 音量 · M 静音 · F 全屏 · , / . 倍速 · N 下一集</div>
   </div>

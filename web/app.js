@@ -1502,7 +1502,7 @@
     state.lastPos = Math.max(0, Math.floor(startAt || 0));
     state.line = lineIdx; state.epIdx = epIdx;
     markActiveEp(lineIdx, epIdx);
-    $('pTitle').textContent = (d.title || '') + ' · ' + (ep.name || '');
+    syncPlayerChrome(d, line, ep);
     histTouch({
       source: state.viewSource, id: d.id, title: d.title, cover: d.cover,
       lineIdx: lineIdx, lineName: line.name, epIdx: epIdx, epName: ep.name,
@@ -1558,6 +1558,7 @@
     syncHlsBuffer();
     var btn = $('btnRate');
     if (btn) { btn.textContent = rateLabel(state.rate); btn.classList.toggle('on', state.rate !== 1); }
+    syncRateMenu();
   }
   function pushRate(r) {
     if (!state.user) return;
@@ -1843,7 +1844,8 @@
     var full = chosen || currentResolutionLabel() || '自动';
     var mobile = !!(mqMobile && mqMobile.matches);
     var qlabel = mobile ? (String(full).replace(/（[^）]*）/g, '').trim() || '自动') : full;
-    btn.textContent = '清晰度 ' + qlabel;
+    btn.textContent = qlabel;
+    btn.title = '清晰度：' + full;
     btn.classList.toggle('on', multi);
   }
   function buildQualityMenu() {
@@ -1995,23 +1997,31 @@
       toast('当前浏览器不支持全屏');
     }
   }
-  // 全屏顶栏自动淡出：默认只留画面；鼠标移动 / 触摸 / 按键重新唤出，3 秒无操作再次隐藏。
-  // 之前全屏把整条顶栏 display:none，「退出全屏」按钮在手机上根本点不到（没有 Esc/F），这里补回入口。
+  // 播放器控制层自动淡出：播放中 2.6 秒无操作就收起，暂停 / 打开菜单 / 选集面板时保持显示。
+  // 以前只在全屏生效，普通窗口里控制条常驻反而压缩画面；现在全尺寸统一。
   var fsIdleTimer = null;
   function fsBox() { return document.querySelector('.player-inner'); }
-  function showPlayerUi() {
-    var box = fsBox();
-    if (!box || !isFullscreen()) return;
-    box.classList.remove('fs-idle');
-    if (fsIdleTimer) clearTimeout(fsIdleTimer);
+  function showPlayerUi(sticky) {
+    var box = fsBox(); if (!box) return;
+    box.classList.remove('ui-idle');
+    if (sticky) box.classList.add('ui-sticky');
+    if (fsIdleTimer) { clearTimeout(fsIdleTimer); fsIdleTimer = null; }
+    if (box.classList.contains('ui-sticky')) return;
+    var v = $('video');
+    if (!v || v.paused) return;
     fsIdleTimer = setTimeout(function () {
       fsIdleTimer = null;
-      if (isFullscreen()) box.classList.add('fs-idle');
-    }, 3000);
+      var b = fsBox(); if (!b || b.classList.contains('ui-sticky')) return;
+      var vv = $('video'); if (vv && !vv.paused) b.classList.add('ui-idle');
+    }, 2600);
+  }
+  function releasePlayerUi() {
+    var box = fsBox(); if (box) box.classList.remove('ui-sticky');
+    showPlayerUi();
   }
   function resetPlayerUi() {
     if (fsIdleTimer) { clearTimeout(fsIdleTimer); fsIdleTimer = null; }
-    var box = fsBox(); if (box) box.classList.remove('fs-idle');
+    var box = fsBox(); if (box) box.classList.remove('ui-idle', 'ui-sticky');
   }
   function syncFullBtn() {
     var b = $('btnFull'); if (!b) return;
@@ -2051,7 +2061,9 @@
       retry.textContent = coding && canCompat ? '切到 360P 兼容' : '重试';
       retry.classList.toggle('hidden', coding && !canCompat);
     }
+    hidePlayerLoading();
     box.classList.remove('hidden');
+    showPlayerUi(true);
     loadFallback(); // 顺手找同剧的其它源，播放失败时给一条能直接续上的路
   }
 
@@ -2351,11 +2363,14 @@
     updateQualityBtn();
     destroyHls();
     hidePlayerError();
+    resetPlayerChrome();
+    showPlayerLoading('正在加载…');
     clearDiag();
     // 从直链切到 HLS（或反过来）时先清掉旧的 src，避免残留地址干扰新的播放源。
     v.removeAttribute('src');
     try { v.load(); } catch (e) {}
     $('player').classList.remove('hidden');
+    document.documentElement.classList.add('player-open');
     if (state.hlsMode) attachHls(url);
     else v.src = url;
     applyRate();
@@ -2503,6 +2518,8 @@
     if (document.visibilityState && document.visibilityState !== 'visible') return false;
     var modals = document.querySelectorAll('.modal:not(.hidden)');
     if (modals && modals.length) return false;
+    var epPanel = $('pEpisodePanel');
+    if (epPanel && epPanel.classList.contains('open')) return false;
     return true;
   }
 
@@ -2637,6 +2654,198 @@
     diagTimers.push(id);
   }
 
+  // ---- 新版播放器控制层（标题 / 进度 / 音量 / 倍速菜单 / 选集抽屉） ----
+  // 短片多为 9:16 竖屏：按视频真实比例收窄舞台，桌面端不再把竖屏画面塞进 16:9 大黑框。
+  function syncStageAspect() {
+    var v = $('video'), stage = document.querySelector('.p-stage');
+    if (!v || !stage) return;
+    var w = v.videoWidth, h = v.videoHeight;
+    if (!w || !h) return;
+    var par = w / h;
+    if (!isFinite(par) || par <= 0) return;
+    par = Math.max(0.5, Math.min(2.4, par));
+    stage.style.setProperty('--par', String(Math.round(par * 10000) / 10000));
+  }
+  function syncPlayerChrome(d, line, ep) {
+    var t = $('pTitle'); if (t) t.textContent = d.title || '';
+    var idx = (line && line.episodes) ? line.episodes.indexOf(ep) : -1;
+    var total = (line && line.episodes) ? line.episodes.length : 0;
+    var bits = [];
+    if (total) bits.push('第 ' + (idx + 1) + ' / ' + total + ' 集');
+    if (line && line.name) bits.push(line.name);
+    var m = $('pMeta'); if (m) m.textContent = bits.join(' · ');
+    var bd = $('pBackdrop');
+    if (bd) bd.style.backgroundImage = d.cover ? ('url("' + String(d.cover).replace(/"/g, '%22') + '")') : '';
+    var panel = $('pEpisodePanel');
+    if (panel && panel.classList.contains('open')) renderEpisodePanel();
+  }
+  function syncVolumeUi() {
+    var v = $('video'); if (!v) return;
+    var vol = $('pVolume'); if (vol) vol.value = String(v.muted ? 0 : (v.volume == null ? 1 : v.volume));
+    var box = fsBox(); if (box) box.classList.toggle('is-muted', !!v.muted || v.volume === 0);
+  }
+  function syncPlayUi() {
+    var v = $('video'), box = fsBox(); if (!box) return;
+    box.classList.toggle('is-playing', !!v && !v.paused && !v.ended);
+  }
+  function syncPlayerTimeline() {
+    var v = $('video'); if (!v) return;
+    var dur = (isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
+    var cur = v.currentTime || 0;
+    var pct = dur ? Math.max(0, Math.min(100, cur / dur * 100)) : 0;
+    var played = $('pPlayed'); if (played) played.style.width = pct + '%';
+    var curEl = $('pCur'); if (curEl) curEl.textContent = fmtDur(cur);
+    var durEl = $('pDur'); if (durEl) durEl.textContent = dur ? fmtDur(dur) : '--:--';
+    var buf = 0;
+    try { if (v.buffered && v.buffered.length) buf = v.buffered.end(v.buffered.length - 1); } catch (e) {}
+    var bpct = dur ? Math.max(0, Math.min(100, buf / dur * 100)) : 0;
+    var bufEl = $('pBuffer'); if (bufEl) bufEl.style.width = bpct + '%';
+    var pr = $('pProgress'); if (pr) pr.setAttribute('aria-valuenow', String(Math.round(pct)));
+  }
+  function showPlayerLoading(text) {
+    var el = $('pLoading'); if (!el) return;
+    var t = $('pLoadingText'); if (t) t.textContent = text || '正在加载…';
+    el.classList.remove('hidden');
+    showPlayerUi(true); // 缓冲/起播期间控制层保持可见，别让用户对着黑屏找不到按钮
+  }
+  function hidePlayerLoading() { var el = $('pLoading'); if (el) el.classList.add('hidden'); }
+  function togglePlay() {
+    var v = $('video'); if (!v) return;
+    if (v.paused) { var pr = v.play(); if (pr && pr.catch) pr.catch(function () {}); }
+    else v.pause();
+  }
+  function resetPlayerChrome() {
+    closeRateMenu(); closeQualityMenu(); closeEpisodePanel();
+    var box = fsBox(); if (box) box.classList.remove('is-playing', 'ui-idle', 'ui-sticky');
+    hidePlayerLoading();
+    syncVolumeUi(); syncPlayerTimeline(); showPlayerUi();
+  }
+  function seekToRatio(ratio) {
+    var v = $('video'); if (!v || !isFinite(v.duration) || v.duration <= 0) return;
+    var t = Math.max(0, Math.min(v.duration - 0.2, ratio * v.duration));
+    try { v.currentTime = t; } catch (e) {}
+    syncPlayerTimeline();
+  }
+  var progressDragging = false;
+  function bindProgressBar() {
+    var el = $('pProgress'); if (!el) return;
+    function ratio(e) {
+      var r = el.getBoundingClientRect();
+      return r.width ? Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) : 0;
+    }
+    el.addEventListener('pointerdown', function (e) {
+      if (e.button != null && e.button !== 0) return;
+      e.preventDefault();
+      progressDragging = true; el.classList.add('dragging');
+      try { el.setPointerCapture(e.pointerId); } catch (err) {}
+      seekToRatio(ratio(e)); showPlayerUi(true);
+    });
+    el.addEventListener('pointermove', function (e) { if (progressDragging) seekToRatio(ratio(e)); });
+    function end(e) {
+      if (!progressDragging) return;
+      progressDragging = false; el.classList.remove('dragging');
+      try { el.releasePointerCapture(e.pointerId); } catch (err) {}
+      releasePlayerUi();
+    }
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  }
+  function syncRateMenu() {
+    var opts = document.querySelectorAll('.p-rateopt');
+    for (var i = 0; i < opts.length; i++) {
+      opts[i].classList.toggle('active', Number(opts[i].getAttribute('data-rate')) === Number(state.rate));
+    }
+  }
+  function closeRateMenu() {
+    var m = $('rateMenu'); if (!m) return;
+    var wasOpen = !m.classList.contains('hidden');
+    m.classList.add('hidden');
+    if (wasOpen) releasePlayerUi();
+  }
+  function toggleRateMenu(e) {
+    if (e) e.stopPropagation();
+    var m = $('rateMenu'); if (!m) return;
+    var show = m.classList.contains('hidden');
+    closeQualityMenu();
+    if (show) { syncRateMenu(); m.classList.remove('hidden'); showPlayerUi(true); }
+    else closeRateMenu();
+  }
+  function renderEpisodePanel() {
+    var d = state.detail; if (!d) return;
+    var line = d.lines[state.line] || d.lines[0]; if (!line) return;
+    var list = $('pEpList'); if (!list) return;
+    list.textContent = '';
+    var meta = $('pEpMeta'); if (meta) meta.textContent = line.episodes.length + ' 集';
+    for (var i = 0; i < line.episodes.length; i++) {
+      (function (idx) {
+        var ep = line.episodes[idx];
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'p-epbtn' + (idx === state.epIdx ? ' current' : '');
+        b.textContent = ep.name || ('第 ' + (idx + 1) + ' 集');
+        b.title = ep.name || '';
+        b.addEventListener('click', function () { closeEpisodePanel(); playEpisode(state.line, idx, 0, false); });
+        list.appendChild(b);
+      })(i);
+    }
+    var cur = list.querySelector('.p-epbtn.current');
+    if (cur && cur.scrollIntoView) { try { cur.scrollIntoView({ block: 'center' }); } catch (e) {} }
+  }
+  function openEpisodePanel() {
+    if (!state.detail) { toast('请先选择剧集'); return; }
+    renderEpisodePanel();
+    var panel = $('pEpisodePanel'); if (panel) panel.classList.add('open');
+    showPlayerUi(true);
+  }
+  function closeEpisodePanel() {
+    var panel = $('pEpisodePanel'); if (!panel) return;
+    var wasOpen = panel.classList.contains('open');
+    panel.classList.remove('open');
+    if (wasOpen) releasePlayerUi();
+  }
+  function toggleEpisodePanel(e) {
+    if (e) e.stopPropagation();
+    var panel = $('pEpisodePanel');
+    if (panel && panel.classList.contains('open')) closeEpisodePanel();
+    else openEpisodePanel();
+  }
+  function bindPlayerChrome() {
+    bindProgressBar();
+    var play = $('btnPlayToggle'); if (play) play.addEventListener('click', function (e) { e.stopPropagation(); togglePlay(); });
+    var center = $('btnCenterPlay'); if (center) center.addEventListener('click', function (e) { e.stopPropagation(); togglePlay(); });
+    var stage = $('pStage');
+    if (stage) stage.addEventListener('click', function (e) {
+      if (e.target && e.target.closest && e.target.closest('button, input, .p-drawer, .p-menu, .qmenu')) return;
+      var box = fsBox();
+      if (box && box.classList.contains('ui-idle')) { showPlayerUi(); return; }
+      togglePlay();
+    });
+    var back = $('btnBack10'); if (back) back.addEventListener('click', function () { var v = $('video'); if (v) v.currentTime = Math.max(0, (v.currentTime || 0) - 10); });
+    var fwd = $('btnFwd10'); if (fwd) fwd.addEventListener('click', function () { var v = $('video'); if (v) v.currentTime = (v.currentTime || 0) + 10; });
+    var mute = $('btnMute'); if (mute) mute.addEventListener('click', function () { var v = $('video'); if (!v) return; v.muted = !v.muted; syncVolumeUi(); showPlayerUi(true); });
+    var vol = $('pVolume');
+    if (vol) vol.addEventListener('input', function () {
+      var v = $('video'); if (!v) return;
+      v.volume = Number(vol.value);
+      if (v.volume > 0) v.muted = false;
+      syncVolumeUi(); showPlayerUi(true);
+    });
+    var ep = $('btnEpisodes'); if (ep) ep.addEventListener('click', toggleEpisodePanel);
+    var epClose = $('btnEpClose'); if (epClose) epClose.addEventListener('click', function (e) { e.stopPropagation(); closeEpisodePanel(); });
+    var rm = $('rateMenu');
+    if (rm) rm.addEventListener('click', function (e) {
+      var t = e.target && e.target.closest ? e.target.closest('.p-rateopt') : null;
+      if (!t) return;
+      e.stopPropagation();
+      closeRateMenu();
+      setRate(Number(t.getAttribute('data-rate')));
+    });
+    document.addEventListener('click', function (e) {
+      var wrap = document.querySelector('.p-ratewrap'); var menu = $('rateMenu');
+      if ((!wrap || !wrap.contains(e.target)) && (!menu || !menu.contains(e.target))) closeRateMenu();
+    });
+  }
+
   function bindPlayerEvents() {
     var v = $('video');
     v.addEventListener('loadedmetadata', function () {
@@ -2743,7 +2952,7 @@
     var fsEl = fsBox();
     if (fsEl) {
       ['mousemove', 'pointerdown', 'touchstart'].forEach(function (ev) {
-        fsEl.addEventListener(ev, showPlayerUi, { passive: true });
+        fsEl.addEventListener(ev, function () { showPlayerUi(); }, { passive: true });
       });
     }
     document.addEventListener('keydown', onPlayerKey);
@@ -2752,6 +2961,21 @@
     // iOS 原生视频全屏没有 fullscreenchange，只能靠这组 webkit 事件同步按钮与 state
     v.addEventListener('webkitbeginfullscreen', function () { state.iosFs = true; syncFullBtn(); });
     v.addEventListener('webkitendfullscreen', function () { state.iosFs = false; syncFullBtn(); });
+    v.addEventListener('timeupdate', syncPlayerTimeline);
+    v.addEventListener('durationchange', syncPlayerTimeline);
+    v.addEventListener('progress', syncPlayerTimeline);
+    v.addEventListener('loadedmetadata', syncPlayerTimeline);
+    v.addEventListener('loadedmetadata', hidePlayerLoading);
+    v.addEventListener('loadedmetadata', syncStageAspect);
+    v.addEventListener('loadeddata', syncStageAspect);
+    v.addEventListener('canplay', hidePlayerLoading);
+    v.addEventListener('playing', function () { hidePlayerLoading(); syncPlayUi(); });
+    v.addEventListener('waiting', function () { showPlayerLoading('正在缓冲…'); });
+    v.addEventListener('stalled', function () { showPlayerLoading('正在缓冲…'); });
+    v.addEventListener('play', function () { syncPlayUi(); var box = fsBox(); if (box) box.classList.remove('ui-sticky'); showPlayerUi(); });
+    v.addEventListener('pause', function () { syncPlayUi(); showPlayerUi(true); });
+    v.addEventListener('volumechange', syncVolumeUi);
+    bindPlayerChrome();
   }
 
   function onPlayerKey(e) {
@@ -2762,9 +2986,15 @@
     var v = $('video'), k = e.key;
     showPlayerUi();
     if (k === 'Escape') {
+      var epPanel = $('pEpisodePanel');
+      if (epPanel && epPanel.classList.contains('open')) { closeEpisodePanel(); return; }
+      var rateMenu = $('rateMenu');
+      if (rateMenu && !rateMenu.classList.contains('hidden')) { closeRateMenu(); return; }
       closeQualityMenu();
       // 正常浏览器 Esc 会自己退出元素全屏；PWA / iframe 里不一定，这里补一刀保证退得掉。
-      if (isFullscreen()) toggleFullscreen();
+      if (isFullscreen()) { toggleFullscreen(); return; }
+      // 不在全屏时 Esc 直接关播放器，与关闭按钮的 title 一致。
+      closePlayer();
       return;
     }
     if (k === ' ' || k === 'Spacebar' || k === 'k' || k === 'K') {
@@ -3009,7 +3239,11 @@
     // P2(W-09)：让起播后 1.2s 的「后台补档」定时器失效，避免关闭后仍重新取流、写回 ?quality=。
     state.playToken = (state.playToken || 0) + 1;
     closeQualityMenu();
+    closeRateMenu();
+    closeEpisodePanel();
     hidePlayerError();
+    hidePlayerLoading();
+    resetPlayerUi();
     clearDiag();
     state.autoNextLatch = false;
     state.epSwitching = false;
@@ -3021,6 +3255,7 @@
     state.hlsMode = false;
     state.switching = false;
     $('player').classList.add('hidden');
+    document.documentElement.classList.remove('player-open');
   }
 
   function nextEpisode(opts) {
@@ -3458,7 +3693,7 @@
   $('btnManage').addEventListener('click', openManage);
   $('btnManageClose').addEventListener('click', closeManage);
   $('btnCheckUpdates').addEventListener('click', checkSourceUpdates);
-  $('btnRate').addEventListener('click', function () { cycleRate(1); });
+  $('btnRate').addEventListener('click', toggleRateMenu);
   $('btnQuality').addEventListener('click', toggleQualityMenu);
   document.addEventListener('click', function (e) {
     var w = document.querySelector('.qwrap'); var m = $('qualityMenu');
