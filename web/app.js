@@ -874,16 +874,21 @@
       if (original && img.src.indexOf('/api/media') === -1) img.src = authUrl('/api/media?u=' + encodeURIComponent(original));
       else if (img.src !== PLACEHOLDER) img.src = PLACEHOLDER;
     };
-    var body = document.createElement('div'); body.className = 'cbody';
+    var wrap = document.createElement('div'); wrap.className = 'poster-wrap';
+    wrap.appendChild(img);
+    var play = document.createElement('span'); play.className = 'card-play'; play.setAttribute('aria-hidden', 'true');
+    var ico = document.createElement('span'); ico.className = 'cp-ico'; ico.textContent = '▶';
+    play.appendChild(ico); wrap.appendChild(play);
     if (item.sourceName) {
       var badge = document.createElement('div'); badge.className = 'cbadge'; badge.textContent = item.sourceName;
-      card.appendChild(badge);
+      wrap.appendChild(badge);
     }
     if (item.score && Number(item.score) > 0) {
       var sb = document.createElement('div'); sb.className = 'scorebadge';
       sb.textContent = '★ ' + Number(item.score).toFixed(1);
-      card.appendChild(sb);
+      wrap.appendChild(sb);
     }
+    var body = document.createElement('div'); body.className = 'cbody';
     var t = document.createElement('div'); t.className = 'ctitle'; t.textContent = item.title || '未命名';
     var r = document.createElement('div'); r.className = 'crem'; r.textContent = item.remarks || '';
     body.appendChild(t); body.appendChild(r);
@@ -896,8 +901,15 @@
       ct.appendChild(reasonEl); ct.classList.remove('hidden'); tagCount += 1;
     }
     if (tagCount) body.appendChild(ct);
-    card.appendChild(img); card.appendChild(body);
-    card.addEventListener('click', function () { openDetail(item.id, item.source || ''); });
+    card.appendChild(wrap); card.appendChild(body);
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
+    card.setAttribute('aria-label', (item.title || '未命名') + '，查看详情');
+    var open = function () { openDetail(item.id, item.source || ''); };
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+    });
     return card;
   }
 
@@ -929,6 +941,7 @@
     if (grid.children.length) clearEmptyState();
     else if (!state.searching) setEmptyState('没有内容');
     $('btnMore').classList.toggle('hidden', !state.hasMore);
+    syncListCount();
     // 结果不足一屏时不会产生滚动，IntersectionObserver 也不会再次触发，
     // 这里主动补一次「是否已到底」的判定，让后续分页能继续加载。
     // 定时器要带上视图令牌：视图已经换掉时不能再替新视图翻页（否则会把新视图的页码推错）。
@@ -936,15 +949,138 @@
     if (state.hasMore && items.length) setTimeout(function () { if (token === reqSeq) maybeAutoMore(); }, 700);
   }
 
+  function hideChipbar() {
+    var bar = $('chipbar');
+    if (bar) bar.classList.add('hidden');
+  }
+
   function renderChips() {
     var box = $('chips'); box.textContent = '';
-    if (!state.classes.length) return;
+    var bar = $('chipbar');
+    if (!state.classes.length) { if (bar) bar.classList.add('hidden'); return; }
+    if (bar) bar.classList.remove('hidden');
     state.classes.forEach(function (c) {
       var b = document.createElement('button'); b.className = 'chip' + (state.tid === c.id ? ' active' : '');
       b.textContent = c.name;
       b.addEventListener('click', function () { loadCategory(c.id); });
       box.appendChild(b);
     });
+  }
+
+  // ---- 首页/列表页头部 ----
+  function sourceLabel(id) {
+    var sid = id || (state.source === '__all' ? '' : state.source);
+    var hit = (state.sources || []).filter(function (s) { return s.id === sid; })[0];
+    return hit ? hit.name : (sid || '红果短剧');
+  }
+
+  function setListHead(o) {
+    o = o || {};
+    var k = $('lhKicker'), t = $('lhTitle'), s = $('lhSub'), c = $('lhCount'), u = $('lhCountLabel');
+    if (k) k.textContent = o.kicker || '片库';
+    if (t) t.textContent = o.title || '热播片单';
+    if (s) s.textContent = o.sub || '';
+    if (u) u.textContent = o.unit || '部短剧';
+    if (c) {
+      c.classList.toggle('loading', !!o.loading);
+      c.textContent = o.loading ? '…' : (o.count != null ? String(o.count) : '0');
+    }
+  }
+
+  function syncListCount() {
+    var grid = $('grid'), c = $('lhCount');
+    if (!grid || !c) return;
+    var n = grid.children.length;
+    if (state.mode === 'home' && state.heroPool && state.heroPool.length) n += state.heroPool.length;
+    c.textContent = String(n);
+    c.classList.remove('loading');
+  }
+
+  // ---- 今日精选 ----
+  function heroKey(it) { return ((it && it.source) || '') + '|' + (it && it.id != null ? it.id : ''); }
+
+  function hideHero() {
+    state.heroPool = [];
+    state.heroIndex = 0;
+    state.heroItem = null;
+    var el = $('homeHero');
+    if (el) el.classList.add('hidden');
+  }
+
+  function renderHeroPool(items) {
+    if (state.mode !== 'home') { hideHero(); return; }
+    var pool = [], seen = {};
+    (items || []).forEach(function (it) {
+      if (pool.length >= 6 || !it || !it.cover || !it.title) return;
+      var k = heroKey(it);
+      if (seen[k]) return;
+      seen[k] = 1; pool.push(it);
+    });
+    state.heroPool = pool;
+    state.heroIndex = 0;
+    state.heroItem = null;
+    if (!pool.length) { hideHero(); return; }
+    renderHero();
+  }
+
+  function renderHero() {
+    var el = $('homeHero');
+    var pool = state.heroPool || [];
+    if (!el || state.mode !== 'home' || !pool.length) { hideHero(); return; }
+    var idx = state.heroIndex % pool.length;
+    var it = pool[idx];
+    state.heroItem = it;
+    el.classList.remove('hidden');
+
+    var bg = $('hhBg');
+    if (bg) {
+      var url = posterUrl(it.cover || '');
+      bg.style.backgroundImage = url ? 'url("' + String(url).replace(/"/g, '%22') + '")' : '';
+    }
+    var img = $('hhImg');
+    if (img) {
+      var original = it.cover || '';
+      img.onerror = function () {
+        if (original && img.src.indexOf('/api/media') === -1) img.src = authUrl('/api/media?u=' + encodeURIComponent(original));
+        else if (img.src !== PLACEHOLDER) img.src = PLACEHOLDER;
+      };
+      img.src = posterUrl(original);
+    }
+    var kicker = $('hhKicker');
+    if (kicker) kicker.textContent = '今日精选 · ' + (idx + 1) + '/' + pool.length;
+    var title = $('hhTitle');
+    if (title) title.textContent = it.title || '未命名';
+
+    var meta = $('hhMeta'); if (meta) {
+      meta.textContent = '';
+      [it.remarks, it.sourceName || sourceLabel(it.source), it.year].forEach(function (text) {
+        if (!text) return;
+        var span = document.createElement('span'); span.textContent = text; meta.appendChild(span);
+      });
+    }
+    var desc = $('hhDesc');
+    if (desc) {
+      desc.textContent = it.desc || '';
+      desc.classList.toggle('hidden', !it.desc);
+    }
+    var tags = $('hhTags');
+    if (tags) {
+      tags.textContent = '';
+      tagList(it.tags).slice(0, 5).forEach(function (text) {
+        var span = document.createElement('span'); span.className = 'hh-tag'; span.textContent = text; tags.appendChild(span);
+      });
+      tags.classList.toggle('hidden', !tags.children.length);
+    }
+    var shuffle = $('hhShuffle');
+    if (shuffle) shuffle.classList.toggle('hidden', pool.length < 2);
+  }
+
+  function withoutHero(items) {
+    var pool = state.heroPool || [];
+    if (!pool.length) return items || [];
+    var skip = {};
+    pool.forEach(function (it) { skip[heroKey(it)] = 1; });
+    return (items || []).filter(function (it) { return !skip[heroKey(it)]; });
   }
 
   function setView(view) {
@@ -984,12 +1120,25 @@
     var seq = nextReq();
     state.aggregate = false; state.aggGroups = [];
     state.mode = 'home'; state.tid = ''; state.q = ''; state.page = 1;
+    hideHero();
+    $('chips').textContent = '';
+    hideChipbar();
     if (state.source === '__all') {
-      $('grid').textContent = ''; $('chips').textContent = ''; $('btnMore').classList.add('hidden');
+      setListHead({
+        kicker: '聚合模式', title: '先搜索，再聚合',
+        sub: '输入关键词回车，同时检索所有已启用的数据源',
+        unit: '个源', count: (state.sources || []).length
+      });
+      $('grid').textContent = ''; $('btnMore').classList.add('hidden');
       state.classes = []; state.items = []; state.hasMore = false;
       setEmptyState('「全部源」模式只用于聚合搜索：输入关键词回车，会同时检索所有已启用的源。');
       return;
     }
+    setListHead({
+      kicker: '今日片单', title: '热播片单',
+      sub: '红果实时热播 · 向下滚动自动加载',
+      unit: '部短剧', loading: true
+    });
     $('grid').textContent = ''; $('btnMore').classList.add('hidden');
     setEmptyState('加载中…');
     return api('/api/home', { source: cur(), page: 1 }, { timeoutMs: LIST_TIMEOUT_MS }).then(function (r) {
@@ -998,7 +1147,9 @@
       state.classes = r.classes || [];
       state.items = r.items || []; state.hasMore = !!r.hasMore;
       renderChips();
-      renderItems(state.items, false);
+      renderHeroPool(state.items);
+      renderItems(withoutHero(state.items), false);
+      if (state.heroPool.length) clearEmptyState();
       if (!state.items.length && state.classes.length) {
         return loadCategory(state.classes[0].id);
       }
@@ -1007,6 +1158,7 @@
       if (!isCurrent(seq)) return;
       state.failedAction = loadHome;
       showError(e);
+      syncListCount();
     });
   }
 
@@ -1016,6 +1168,9 @@
     state.hasMore = false;
     var seq = nextReq();
     state.aggregate = false; state.aggGroups = []; state.mode = 'category'; state.tid = tid; state.page = 1; state.q = '';
+    hideHero();
+    var cls = (state.classes || []).filter(function (c) { return c.id === tid; })[0];
+    setListHead({ kicker: '频道片单', title: cls ? cls.name : '分类', sub: '按频道浏览 · 向下滚动自动加载', unit: '部短剧', loading: true });
     renderChips();
     setEmptyState('加载中…'); $('grid').textContent = ''; $('btnMore').classList.add('hidden');
     return api('/api/category', { source: cur(), tid: tid, page: 1 }, { timeoutMs: LIST_TIMEOUT_MS }).then(function (r) {
@@ -1030,6 +1185,7 @@
       if (!isCurrent(seq)) return;
       state.failedAction = function () { loadCategory(tid); };
       showError(e);
+      syncListCount();
     });
   }
 
@@ -1091,6 +1247,8 @@
     var seq = nextReq();
     state.aggregate = false; state.aggGroups = [];
     state.mode = 'recommend'; state.tid = ''; state.q = ''; state.page = 1; state.classes = [];
+    hideHero(); hideChipbar();
+    setListHead({ kicker: '必看榜单', title: '为你推荐', sub: '综合评分、热度与更新排序', unit: '部短剧', loading: true });
     $('chips').textContent = ''; $('grid').textContent = ''; $('btnMore').classList.add('hidden');
     setEmptyState('加载推荐中…');
     setAutoMore(true);
@@ -1127,6 +1285,8 @@
     var act = function () { loadForYou(); };
     state.aggregate = false; state.aggGroups = [];
     state.mode = 'foryou'; state.tid = ''; state.q = ''; state.page = 1; state.classes = [];
+    hideHero(); hideChipbar();
+    setListHead({ kicker: '专属片单', title: '猜你喜欢', sub: '根据你的观看记录实时计算', unit: '部短剧', loading: true });
     $('chips').textContent = ''; $('grid').textContent = ''; $('btnMore').classList.add('hidden');
     setEmptyState('正在为你挑选…');
     setAutoMore(false); state.loadingMore = true;
@@ -1330,6 +1490,7 @@
       } else if (notes.length) {
         showNotice('部分源未按关键词检索 —— ' + notes.slice(0, 3).join('；'));
       }
+      syncListCount();
       state.loadingMore = false;
       setAutoMore(false);
       return { attempted: attempted, failed: failed };
@@ -1347,6 +1508,12 @@
     // 它会抢先替这次搜索翻第 2 页（旧 bug：搜索还没回来就先发了 page=2）。
     state.hasMore = false;
     $('chips').textContent = ''; state.items = []; $('grid').textContent = ''; $('btnMore').classList.add('hidden');
+    hideHero(); hideChipbar();
+    setListHead({
+      kicker: '搜索结果', title: q,
+      sub: cur() === '__all' ? '同时检索所有已启用的数据源' : '来源：' + sourceLabel(cur()),
+      unit: '条结果', loading: true
+    });
     setEmptyState('搜索中…');
     if (cur() === '__all') { state.failedAction = retryCurrent; startAggSearch(q, false); return; }
     state.aggregate = false; state.aggGroups = [];
@@ -3803,6 +3970,16 @@
     }
     return false;
   }
+
+  $('hhOpen').addEventListener('click', function () {
+    var it = state.heroItem;
+    if (it) openDetail(it.id, it.source || '');
+  });
+  $('hhShuffle').addEventListener('click', function () {
+    if (!state.heroPool.length) return;
+    state.heroIndex = (state.heroIndex + 1) % state.heroPool.length;
+    renderHero();
+  });
 
   bindPlayerEvents();
   // P2(#4)：启动即探测 HEVC 解码能力，清晰度菜单才能给出「HEVC·本机不支持」标注

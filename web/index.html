@@ -90,7 +90,36 @@
       <div id="healthBar" class="healthbar hidden"></div>
       <div id="notice" class="notice hidden"></div>
     </div>
-    <div id="chips" class="chips"></div>
+    <section id="homeHero" class="home-hero hidden" aria-label="今日精选">
+      <div id="hhBg" class="hh-bg" aria-hidden="true"></div>
+      <div class="hh-shade" aria-hidden="true"></div>
+      <div class="hh-inner">
+        <div class="hh-copy">
+          <div class="hh-kicker"><span class="hh-pulse"></span><span id="hhKicker">今日精选</span></div>
+          <h2 id="hhTitle" class="hh-title">加载中…</h2>
+          <div id="hhMeta" class="hh-meta"></div>
+          <p id="hhDesc" class="hh-desc"></p>
+          <div id="hhTags" class="hh-tags"></div>
+          <div class="hh-actions">
+            <button id="hhOpen" class="btn hh-play" type="button">▶ 查看详情</button>
+            <button id="hhShuffle" class="btn ghost hh-shuffle" type="button" title="换一部精选">↻ 换一部</button>
+          </div>
+        </div>
+        <div class="hh-poster" aria-hidden="true"><img id="hhImg" alt="" referrerpolicy="no-referrer" /></div>
+      </div>
+    </section>
+    <section id="listHead" class="list-head" aria-live="polite">
+      <div class="lh-main">
+        <div id="lhKicker" class="lh-kicker">今日片单</div>
+        <h1 id="lhTitle" class="lh-title">热播片单</h1>
+        <p id="lhSub" class="lh-sub">红果实时热播 · 向下滚动自动加载</p>
+      </div>
+      <div class="lh-side"><span id="lhCount" class="lh-count">—</span><span id="lhCountLabel" class="lh-count-label">部短剧</span></div>
+    </section>
+    <div id="chipbar" class="chipbar">
+      <span class="chipbar-label">频道</span>
+      <div id="chips" class="chips"></div>
+    </div>
     <div id="grid" class="grid"></div>
     <div class="morebar"><button id="btnMore" class="btn ghost hidden">加载更多</button></div>
     <div id="sentinel" class="sentinel" aria-hidden="true"></div>
