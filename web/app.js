@@ -1544,6 +1544,20 @@
     });
   }
 
+  function updateDescMore(d) {
+    var btn = $('dDescMore');
+    var hero = $('detail') && $('detail').querySelector('.detail-hero');
+    if (hero) hero.classList.remove('desc-open');
+    if (!btn) return;
+    btn.textContent = '展开简介';
+    btn.classList.toggle('hidden', !(d && d.desc && String(d.desc).length > 90));
+  }
+
+  function setDetailBackdrop(src) {
+    var bd = $('dBackdrop'); if (!bd) return;
+    bd.style.backgroundImage = src ? 'url("' + String(src).replace(/"/g, '%22') + '")' : 'none';
+  }
+
   function openDetail(id, src) {
     // 取视图令牌：连点两部剧时，慢响应晚到会被判过期丢弃，避免「点 A 显示 B」。
     var seq = nextReq();
@@ -1553,19 +1567,33 @@
     $('dTitle').textContent = '加载中…'; $('dMeta').textContent = ''; $('dDesc').textContent = ''; $('dTags').textContent = '';
     $('dCover').src = PLACEHOLDER; $('dEps').textContent = ''; $('dLines').textContent = '';
     $('dSeasons').textContent = ''; $('dSeasons').classList.add('hidden');
+    $('dSource').textContent = '';
+    updateDescMore(null);
+    setDetailBackdrop('');
+    $('dEpsTitle').textContent = '选集';
+    $('dEpsSub').textContent = '正在加载剧集…';
+    $('dEpCount').textContent = '0';
     api('/api/detail', { source: state.viewSource, id: id }).then(function (d) {
       if (!isCurrent(seq)) return;
       state.detail = d; state.line = 0;
       if (d.source) state.viewSource = d.source;
+      $('dSource').textContent = sourceLabel(state.viewSource);
       $('dTitle').textContent = d.title || '未命名';
       $('dMeta').textContent = d.remarks || '';
       renderTagEls($('dTags'), d.tags, 'dtag');
       $('dDesc').textContent = d.desc || '';
+      updateDescMore(d);
       var cover = d.cover || '';
       $('dCover').src = posterUrl(cover);
+      setDetailBackdrop(posterUrl(cover));
       $('dCover').onerror = function () {
-        if (cover && $('dCover').src.indexOf('/api/media') === -1) $('dCover').src = authUrl('/api/media?u=' + encodeURIComponent(cover));
-        else $('dCover').src = PLACEHOLDER;
+        if (cover && $('dCover').src.indexOf('/api/media') === -1) {
+          $('dCover').src = authUrl('/api/media?u=' + encodeURIComponent(cover));
+          setDetailBackdrop($('dCover').src);
+        } else {
+          $('dCover').src = PLACEHOLDER;
+          setDetailBackdrop(PLACEHOLDER);
+        }
       };
       renderSeasons(d); renderLines(d); renderEps(d, 0);
       updateResumeBar(d); updateDetailActions();
@@ -1629,7 +1657,13 @@
   function renderEps(d, lineIdx) {
     var box = $('dEps'); box.textContent = '';
     var line = d.lines && d.lines[lineIdx];
-    if (!line) return;
+    if (!line) {
+      $('dEpCount').textContent = '0';
+      $('dEpsSub').textContent = '暂无可播放剧集';
+      return;
+    }
+    $('dEpCount').textContent = String(line.episodes.length);
+    $('dEpsSub').textContent = (line.name ? line.name + ' · ' : '') + '点击任意一集开始播放';
     var h = histGet(state.viewSource, d.id);
     line.episodes.forEach(function (ep, i) {
       var cls = 'ep';
@@ -3758,6 +3792,11 @@
     }, { rootMargin: '600px 0px' }).observe($('sentinel'));
   }
   $('btnBack').addEventListener('click', function () { setView('home'); });
+  $('dDescMore').addEventListener('click', function () {
+    var hero = $('detail').querySelector('.detail-hero');
+    var open = hero.classList.toggle('desc-open');
+    this.textContent = open ? '收起简介' : '展开简介';
+  });
   $('btnClosePlayer').addEventListener('click', closePlayer);
   $('btnPlayerRetry').addEventListener('click', function () {
     var btn = $('btnPlayerRetry');

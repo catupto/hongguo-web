@@ -129,24 +129,44 @@
 </main>
 
 <section id="detail" class="detail hidden">
-  <button id="btnBack" class="btn ghost back">← 返回</button>
-  <div class="detail-head">
-    <img id="dCover" class="dcover" alt="" referrerpolicy="no-referrer" />
-    <div class="dinfo">
-      <h2 id="dTitle"></h2>
-      <div id="dMeta" class="dmeta"></div>
-      <div id="dTags" class="dtags hidden"></div>
-      <p id="dDesc" class="ddesc"></p>
-      <div id="dActions" class="dacts">
-        <button id="dFav" class="btn ghost mini">☆ 收藏</button>
-        <button id="dFollow" class="btn ghost mini">🔔 追更</button>
+  <div class="detail-crumb">
+    <button id="btnBack" class="btn ghost back">← 返回</button>
+    <span class="detail-crumb-text">剧集详情</span>
+  </div>
+  <div class="detail-hero">
+    <div id="dBackdrop" class="d-backdrop" aria-hidden="true"></div>
+    <div class="d-shade" aria-hidden="true"></div>
+    <div class="detail-head">
+      <div class="dposter-wrap">
+        <img id="dCover" class="dcover" alt="" referrerpolicy="no-referrer" />
+      </div>
+      <div class="dmain">
+        <div class="d-kicker"><span class="d-pulse" aria-hidden="true"></span><span>剧集详情</span><span id="dSource" class="dsource"></span></div>
+        <h1 id="dTitle"></h1>
+        <div class="dmeta-row"><div id="dMeta" class="dmeta"></div></div>
+        <div id="dTags" class="dtags hidden"></div>
+      </div>
+      <div class="dextra">
+        <p id="dDesc" class="ddesc"></p>
+        <button id="dDescMore" class="ddesc-more hidden" type="button">展开简介</button>
+        <div id="dActions" class="dacts">
+          <button id="dFav" class="btn ghost mini">☆ 收藏</button>
+          <button id="dFollow" class="btn ghost mini">🔔 追更</button>
+        </div>
       </div>
     </div>
   </div>
   <div id="dResume" class="resume hidden"></div>
   <div id="dSeasons" class="seasons hidden"></div>
   <div id="dLines" class="lines"></div>
-  <h3 class="ep-head">选集</h3>
+  <div class="detail-section-head">
+    <div class="ds-head-main">
+      <div class="lh-kicker">EPISODES</div>
+      <h2 id="dEpsTitle" class="lh-title">选集</h2>
+      <p id="dEpsSub" class="lh-sub">点击任意一集开始播放</p>
+    </div>
+    <div class="lh-side"><span id="dEpCount" class="lh-count">0</span><span class="lh-count-label">集</span></div>
+  </div>
   <div id="dEps" class="eps"></div>
 </section>
 
