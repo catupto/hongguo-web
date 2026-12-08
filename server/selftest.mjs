@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import axios from "axios";
 import fs from "node:fs";
+import os from "node:os";
 import zlib from "node:zlib";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -32,6 +33,9 @@ import {
 import { fail, headersOf, publicMessage, statusOf } from "./errors.mjs";
 import { h264Args, transcodeEncoderInfo, resetTranscodeEncoderCache } from "./transcode.mjs";
 import { createOfficial, officialFetchPlan } from "./official.mjs";
+import { createLogThrottle } from "./log-throttle.mjs";
+import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
+import { createEpisodeCache } from "./episode-cache.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -608,6 +612,106 @@ reportReject(quiet.breaker, "c");
 eq(quiet.logs.length, 1, "节流窗口内只打一条日志");
 reportReject(quiet.breaker, "d");
 eq(quiet.logs.length, 1, "节流窗口内后续失败不再打印");
+
+
+// ------------------------------------------------------------ 日志节流 / 上游熔断 / 解密缓存
+
+section("log-throttle（日志节流）");
+
+{
+  const lines = [];
+  const log = createLogThrottle({ intervalMs: 1000, logger: (line) => lines.push(line) });
+  eq(log("a|b", { event: "x" }, 1000), true, "窗口内首条打印");
+  eq(log("a|b", { event: "x" }, 1500), false, "窗口内重复被抑制");
+  eq(log("a|b", { event: "x" }, 2100), true, "窗口结束后打印汇总");
+  const summary = JSON.parse(lines[1]);
+  eq(summary.suppressed, 1, "汇总条带 suppressed 计数");
+  eq(log.stats().suppressed, 1, "stats 累计被抑制数");
+}
+
+section("upstream-guard（第三方媒体按 origin 熔断）");
+
+{
+  const guard = createUpstreamGuard({
+    name: "selftest",
+    options: { failThreshold: 2, baseCooldownMs: 1000, warnIntervalMs: 0 },
+    logger: () => {},
+  });
+  const first = guard.acquire("https://a.example/x", "media");
+  eq(first.wait, 0, "closed 时放行");
+  guard.success(first);
+  eq(guard.stats().successes, 1, "成功计数");
+  const second = guard.acquire("https://a.example/y", "media");
+  eq(guard.reject(second, "403").opened, false, "第 1 次拒绝未开闸");
+  const third = guard.acquire("https://a.example/z", "media");
+  eq(guard.reject(third, "403").opened, true, "第 2 次拒绝按阈值开闸");
+  eq(guard.acquire("https://a.example/q", "media").wait > 0, true, "开闸后同 origin 直接返回等待秒数");
+  eq(guard.acquire("https://b.example/q", "media").wait, 0, "不同 origin 不受影响");
+  ok(isRejectStatus(403) && isRejectStatus(429) && isRejectStatus(503), "403/429/5xx 视为拒绝");
+  ok(!isRejectStatus(404) && !isRejectStatus(200), "404/200 不算拒绝");
+  const cooldown = upstreamCooldown(2.2, "测试上游");
+  eq(cooldown.code, "UPSTREAM_COOLDOWN", "冷却错误码");
+  eq(cooldown.retryAfter, 3, "冷却秒数向上取整");
+  guard.clear();
+  eq(guard.stats().checks, 0, "clear 后统计归零");
+}
+
+section("episode-cache（解密后落盘 + Range）");
+
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hg-epcache-"));
+  try {
+    const bytes = Buffer.alloc(64);
+    bytes.writeUInt32BE(64, 0);
+    bytes.write("ftyp", 4, "ascii");
+    bytes.write("isom", 8, "ascii");
+    const provider = {
+      async stream() {
+        return {
+          total: bytes.length,
+          quality: "720p",
+          codec: "h264",
+          channel: "test",
+          async chunk(start, end) {
+            return bytes.subarray(start, end + 1);
+          },
+        };
+      },
+    };
+    const cache = createEpisodeCache({
+      provider,
+      dir,
+      maxFiles: 1,
+      maxBytes: 1024 * 1024,
+      maxFileBytes: 1024 * 1024,
+      ttlMs: 60 * 60 * 1000,
+      logger: () => {},
+    });
+    const ep1 = "v1_" + "a".repeat(24);
+    const ep2 = "v1_" + "b".repeat(24);
+    eq(cache.prewarm("bad-id", "720p"), null, "非法 id 不预热");
+    const entry = await cache.prewarm(ep1, "auto", { reason: "selftest" });
+    eq(entry && entry.total, 64, "预热返回完整长度");
+    eq(cache.stats().fills, 1, "预热写入计数");
+    const opened = await cache.open(ep1, "auto");
+    eq(opened && opened.total, 64, "落盘后可 open");
+    eq(cache.stats().hits, 1, "open 计入命中");
+    // 档位未定时预热会发 auto，播放器按实际档位取流：同一集要能复用 auto 缓存。
+    const concrete = await cache.open(ep1, "720p");
+    eq(concrete && concrete.total, 64, "具体档位可复用 auto 缓存");
+    eq(cache.stats().hits, 2, "复用 auto 缓存计入命中");
+    const head = await opened.chunk(0, 7);
+    eq(head.equals(bytes.subarray(0, 8)), true, "缓存文件按 chunk 读取一致");
+    // maxFiles=1：第二集落盘后淘汰第一集。
+    await cache.prewarm(ep2, "720p");
+    eq(cache.stats().entries, 1, "超过 maxFiles 后只保留最新一集");
+    eq(await cache.open(ep1, "720p"), null, "被淘汰的集不再命中");
+    eq(await cache.clear() > 0, true, "clear 删除缓存文件");
+    eq(cache.stats().entries, 0, "clear 后条目归零");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 // -------------------------------------------------------------- 错误码映射
 

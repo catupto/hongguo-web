@@ -2,10 +2,12 @@ import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { fail, statusOf, publicMessage, headersOf } from "./errors.mjs";
 import { createStaticHandler } from "./static.mjs";
-import { createStreamHandler } from "./stream.mjs";
+import { createStreamHandler, QUALITIES } from "./stream.mjs";
 import { serveTranscodePlaylist, serveTranscodeFile, hlsTranscodeStats } from "./hls-tc.mjs";
 import { transcodeStats, transcodeEncoderConfigured, transcodeEncoderCached } from "./transcode.mjs";
-import { proxyMedia, proxyHls } from "./media.mjs";
+import { proxyMedia, proxyHls, mediaGuardStats } from "./media.mjs";
+import { createLogThrottle } from "./log-throttle.mjs";
+import { createEpisodeCache } from "./episode-cache.mjs";
 import { isPrivateHost } from "./net.mjs";
 
 const MAX_BODY = 3 * 1024 * 1024;
@@ -94,7 +96,7 @@ function requireToken(req, token, url) {
 // 例外：POST /api/sources/active 只是「选择当前源」（顶栏下拉框的普通操作），不执行任何
 // 脚本，因此不算管理写——否则未设 TOKEN 的公网反代部署下，前端一切源就被 403 拦掉。
 // 源导入/删除/更新/自检/日志这些会跑代码或改源包的接口仍然只对内网开放。
-const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/];
+const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/];
 
 function isAdminWrite(pathname) {
   return ADMIN_WRITE.some((pattern) => pattern.test(pathname));
@@ -148,7 +150,18 @@ const FOLLOW_DUE_MAX = 20;
 export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6 }) {
   const forceCheckedAt = new Map();
   const serveStatic = createStaticHandler(webDir);
-  const serveStream = createStreamHandler({ provider, limit: maxStreams });
+  const episodeCache = createEpisodeCache({ provider });
+  const serveStream = createStreamHandler({ provider, limit: maxStreams, cache: episodeCache });
+  // 访问日志按「方法+路径+状态」节流：播放一集会产生几十条 Range 请求，
+  // 全部原样打出来只会淹没真正的错误；窗口内的重复请求汇总成一条带 suppressed 的记录。
+  const accessLog = createLogThrottle({ intervalMs: 30 * 1000, logger: (line) => console.log(line) });
+  // 转码/分片请求的路径里带集号与分片号：不归一化的话每个分片都是新 key，节流等于没开。
+  // 只把 /api/tc/<id>/<q>/<file> 收成一条，其它路径（如具体剧集流）保留原样便于定位。
+  function accessLogKey(method, pathname, status) {
+    const tc = /^\/api\/tc\/[^/]+\/([^/]+)\//.exec(pathname);
+    const path = tc ? "/api/tc/:id/" + tc[1] + "/:file" : pathname;
+    return method + "|" + path + "|" + status;
+  }
 
   function currentUser(ctx) {
     const t = ctx.req.headers["x-auth-token"];
@@ -193,19 +206,37 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         ...(typeof serveStream.dedupe === "function" ? { dedupe: serveStream.dedupe() } : {}),
         transcode: transcodeStats(),
         hlsTranscode: hlsTranscodeStats(),
+        upstream: mediaGuardStats(),
+        episodeCache: episodeCache.stats(),
+        accessLog: accessLog.stats(),
         playback: monitor ? monitor.snapshot() : null,
       })],
 
     // ---- 运维：一键清缓存 ----
     // 上游风控/签名变化时的第一步动作：清掉首页 SWR、推荐池、vendor 四层缓存与播放模型缓存。
     // 鉴权沿用全局 TOKEN（dispatch 里对 /api/ 已统一校验），未设 TOKEN 的部署即本机自用。
-    ["POST", /^\/api\/cache\/clear$/, ({ json }) => {
+    ["POST", /^\/api\/cache\/clear$/, async ({ json }) => {
       const cleared = {
         catalog: typeof catalog.clearCache === "function" ? catalog.clearCache() : null,
         provider: typeof provider.clearCache === "function" ? provider.clearCache() : null,
+        episode: await episodeCache.clear(),
       };
       console.log(JSON.stringify({ event: "cache_clear", cleared }));
       return json(200, { ok: true, cleared });
+    }],
+
+    // ---- 预热下一集：只对内置红果生效，前端在播放器起播后静默调用 ----
+    ["POST", /^\/api\/prewarm$/, async ({ req, json }) => {
+      const body = parseJsonBody(await readBody(req));
+      const entry = sources.get(String(body.source || ""));
+      if (!entry || entry.type !== "builtin") throw fail("BAD_INPUT", "只支持内置源预热");
+      const id = String(body.id || "");
+      if (!/^(?:\d{1,30}|v1_[A-Za-z0-9_-]{20,40})$/.test(id)) throw fail("BAD_INPUT", "剧集 id 无效");
+      const quality = String(body.quality || "auto").toLowerCase();
+      if (!QUALITIES.has(quality)) throw fail("BAD_INPUT", "清晰度参数无效");
+      const task = episodeCache.prewarm(id, quality, { reason: "prefetch" });
+      // 202：已接受；队列满时 queued=false，前端无需重试（真正播放时仍会正常走上游）。
+      return json(202, { ok: true, queued: Boolean(task), busy: !task });
     }],
 
     // ---- 播放通道监控告警 ----
@@ -469,6 +500,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
         res,
         logger: (entry) => console.log(JSON.stringify(entry)),
         authSuffix: at ? "?at=" + encodeURIComponent(at) : "",
+        cache: episodeCache,
       });
     }],
     ["GET", /^\/api\/tc\/(\d{1,30})\/([^/]+)\/([^/]+)$/, async ({ req, res, params }) => {
@@ -542,13 +574,13 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       try { pathname = new URL(pathname, "http://localhost").pathname; } catch { /* 非法 URL 原样记 */ }
       const isApi = pathname.startsWith("/api/");
       if (!isApi && res.statusCode < 400) return;
-      console.log(JSON.stringify({
+      accessLog(accessLogKey(req.method, pathname, res.statusCode), {
         event: "access",
         method: req.method,
         path: pathname,
         status: res.statusCode,
         ms: Date.now() - startedAt,
-      }));
+      });
     });
     // 统一安全响应头（静态页、媒体、流也覆盖）。
     res.setHeader("x-content-type-options", "nosniff");

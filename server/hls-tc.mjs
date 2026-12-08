@@ -42,7 +42,7 @@ function jobKey(epId, quality) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function createJob({ provider, epId, quality, logger }) {
+async function createJob({ provider, epId, quality, logger, cache = null }) {
   const key = jobKey(epId, quality);
   const existing = jobs.get(key);
   if (existing) {
@@ -93,17 +93,19 @@ async function createJob({ provider, epId, quality, logger }) {
   if (encInfo.configured !== encInfo.active) STATS.encoderFallbacks += 1;
   running += 1;
   STATS.started += 1;
-  job.promise = runJob(job, { provider, logger }).finally(() => {
+  job.promise = runJob(job, { provider, logger, cache }).finally(() => {
     running -= 1;
     job.touched = Date.now();
   });
   return job;
 }
 
-async function runJob(job, { provider, logger }) {
+async function runJob(job, { provider, logger, cache = null }) {
   let staged = null;
   try {
-    const stream = await provider.stream(job.epId, { quality: job.quality });
+    // 解密缓存里已经有完整文件时，转码直接读本地，不再重复取址/解密；没有才回上游。
+    let stream = cache ? await cache.open(job.epId, job.quality).catch(() => null) : null;
+    if (!stream) stream = await provider.stream(job.epId, { quality: job.quality });
     const codec = String(stream.codec || "").toLowerCase();
     // 官方高清通道不可用（限流/熔断）时，provider 会静默回落成 360P 的 H.264 兼容流。
     // 那不是 VVC/HEVC，硬拿去转码只会在 mp4 解析处报「找不到视频轨」，对用户毫无意义；
@@ -247,10 +249,10 @@ function checkParams(req, quality) {
 }
 
 // GET /api/tc/:epId/:q/index.m3u8 —— 返回（并在需要时启动）该档位的转码清单。
-export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "" }) {
+export async function serveTranscodePlaylist({ provider, epId, quality, req, res, logger, authSuffix = "", cache = null }) {
   checkParams(req, quality);
   if (!/^\d{1,30}$/.test(String(epId))) throw fail("BAD_INPUT", "剧集 id 无效");
-  const job = await createJob({ provider, epId, quality, logger });
+  const job = await createJob({ provider, epId, quality, logger, cache });
   job.lastAccess = Date.now();
   const ok = await waitForPlaylist(job, job.state === "done" ? 2000 : 25000);
   if (!ok) {

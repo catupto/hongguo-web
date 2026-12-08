@@ -2580,6 +2580,8 @@
     state.autoNextLatch = false;
     armPlayWatchdog();
     var p = v.play();
+    // 起播稳定后再预热下一集：只在「内置红果 + 有档位」时生效，失败静默，不抢当前集的起播带宽。
+    setTimeout(prewarmNextEpisode, 3000);
     if (p && p.catch) p.catch(function (err) {
       if (!err) return;
       // 自动连播没有用户手势，部分移动端浏览器会以 NotAllowedError 拦截有声播放；静音重试一次
@@ -3387,6 +3389,31 @@
     };
     if (delay <= 0) runWarm();
     else prefetchWarmTimer = setTimeout(runWarm, Math.round(delay));
+  }
+
+  // 下一集解密缓存预热：播放器起播 3 秒后，把下一集完整拉成服务端本地 MP4。
+  // 只对内置红果有意义（第三方源没有 native 档位，也不经过 /api/stream），
+  // 同一「源+剧+档位+集」只发一次；失败/队列满都静默，不影响正常播放。
+  function prewarmNextEpisode() {
+    if ($('player').classList.contains('hidden')) return;
+    if (state.playKind !== 'native' || !state.detail) return;
+    if (!state.qualityOptions || !state.qualityOptions.length) return;
+    if (navigator.connection && navigator.connection.saveData) return;
+    var line = state.detail.lines && state.detail.lines[state.line];
+    if (!line) return;
+    var next = line.episodes[(state.epIdx || 0) + 1];
+    if (!next) return;
+    var quality = state.qualityKey || 'auto';
+    var key = state.viewSource + '|' + state.detail.id + '|' + quality + '|' + next.id;
+    if (state.prewarmKey === key) return;
+    state.prewarmKey = key;
+    postJson('/api/prewarm', {
+      source: state.viewSource,
+      id: String(next.id),
+      quality: quality,
+    }).catch(function () {
+      // 预热只是锦上添花：服务端未启用缓存、队列满或上游失败都不提示用户。
+    });
   }
 
   function prefetchNext(v) {

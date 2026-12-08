@@ -55,8 +55,8 @@
 | 播放 | HLS 多码率切档、当前分辨率徽标、倍速首尾循环、全屏、下一集预取、跨集自动连播、播放失败诊断、替代源、直连优先 / 代理优先线路 |
 | 个人数据 | 账号登录、观看历史 / 续播、收藏、追剧提醒、倍速偏好，跨设备同步（SQLite） |
 | 界面 | 深色 / 浅色 / 跟随设备三档主题、响应式、手机端菜单抽屉、PWA |
-| 运维 | /health、/api/metrics、/api/alerts、缓存清理、访问日志、Webhook 告警、播放通道探针 |
-| 质量 | server/selftest.mjs 离线自测（241 断言），CI 构建镜像前先跑；发布冒烟脚本 |
+| 运维 | /health、/api/metrics、/api/alerts、缓存清理、下一集预热、访问日志、Webhook 告警、播放通道探针 |
+| 质量 | server/selftest.mjs 离线自测（269 断言），CI 构建镜像前先跑；发布冒烟脚本 |
 
 ## 截图
 
@@ -101,7 +101,7 @@ curl -s http://localhost:8787/health
 正常返回：
 
 ```json
-{"service":"hongguo-web","ok":true,"version":"0.14.31","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false}
+{"service":"hongguo-web","ok":true,"version":"0.14.39","active":"hongguo","sources":5,"accounts":true,"tokenRequired":false}
 ```
 
 也可以跑仓库自带的冒烟脚本（检查健康、源列表、首页、猜你喜欢、通道探针等）：
@@ -200,7 +200,7 @@ docker run -d --name hongguo-web \
 
 不用 compose 时换端口：把 `-p 8787:8787` 和 `-e PORT=8787` 一起改成同一个端口即可。
 
-想固定版本就把镜像换成 `ghcr.io/kid941005/hongguo-web:0.14.31`（Docker Hub 上同名：`docker.io/kid941005/hongguo-web:0.14.31`）。
+想固定版本就把镜像换成 `ghcr.io/kid941005/hongguo-web:0.14.39`（Docker Hub 上同名：`docker.io/kid941005/hongguo-web:0.14.39`）。
 
 ### 镜像与标签
 
@@ -236,7 +236,7 @@ docker run -d --name hongguo-web \
 | 关闭官方 SDK 取址 | environment.HONGGUO_SDK_PLAYBACK: `"0"`（不启用 Python SDK 通道，仅走旧接口与 360P 兼容通道） |
 | 允许代理内网媒体 | environment.ALLOW_PRIVATE_MEDIA: `"1"`（默认拒绝，防 SSRF） |
 | 改时区 | environment.TZ: `"Asia/Shanghai"` |
-| 固定版本 | image 改成 `ghcr.io/kid941005/hongguo-web:0.14.31`，或 Docker Hub 的 `docker.io/kid941005/hongguo-web:0.14.31` |
+| 固定版本 | image 改成 `ghcr.io/kid941005/hongguo-web:0.14.39`，或 Docker Hub 的 `docker.io/kid941005/hongguo-web:0.14.39` |
 
 ### 基础
 
@@ -248,6 +248,22 @@ docker run -d --name hongguo-web \
 | SOURCES_DIR | /app/sources/builtin | 内置源目录，镜像自带 |
 | TOKEN | 空 | 设置后所有 /api/* 需带 `Authorization: Bearer <TOKEN>` 或 `?at=<TOKEN>`（`?token=` 兼容旧链接）；未设置时管理写接口与 /api/metrics 只接受内网来源 |
 | TRUST_PROXY | 空 | 1 时按 X-Forwarded-For 第一跳识别客户端 IP；只在可信反向代理后开启，否则可被伪造 |
+
+### 解密缓存与日志
+
+内置红果的播放流在服务端解密后可以完整落盘，后续同一集只从本地磁盘按 Range 直出；播放器起播 3 秒后还会静默预热下一集。缓存文件在 `DATA_DIR/episode-cache`，按最近使用时间淘汰，只缓存完整 MP4，半截文件不会对外提供。
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| EPISODE_CACHE | 1 | 设为 0 关闭「解密后落盘」缓存与预热（不影响正常播放） |
+| EPISODE_CACHE_MAX_FILES | 30 | 最多保留的完整分集文件数 |
+| EPISODE_CACHE_MAX_BYTES | 2147483648 | 缓存目录总字节上限（默认 2GB） |
+| EPISODE_CACHE_MAX_FILE_MB | 512 | 单个分集文件上限（MB），超过则本次预热失败、不落盘 |
+| EPISODE_CACHE_TTL_HOURS | 24 | 缓存有效期（小时），0 表示不过期；命中会刷新最近使用时间 |
+| EPISODE_CACHE_CONCURRENCY | 1 | 同时下载/预热的任务数；默认串行，避免抢占正在播放的取流 |
+| EPISODE_CACHE_DIR | DATA_DIR/episode-cache | 缓存目录，默认随 DATA_DIR 迁移 |
+
+> 访问日志按「方法 + 路径 + 状态码」做 30 秒窗口节流，转码分片路径会归一化后合并；上游连续 403/429/5xx 时，/api/media、/api/hls 会按上游 origin 熔断并返回 503 + Retry-After，内置红果的官方/兼容通道另有独立的取址熔断。
 
 ### 播放与清晰度
 
@@ -444,10 +460,11 @@ var spider = {
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | /health | 健康检查（含 accounts 是否启用账号系统、tokenRequired 是否需要口令） |
-| GET | /api/metrics | 运行指标：uptime、RSS、取流尝试/失败/空响应、熔断、去重、通道计数、转码任务、官方设备状态 |
+| GET | /api/metrics | 运行指标：uptime、RSS、取流尝试/失败/空响应、熔断、去重、通道计数、转码任务、官方设备状态；另含 upstream、episodeCache、accessLog |
 | GET | /api/alerts | 通道监控快照：status（ok / degraded / down / unknown）、失败次数、最近告警 |
 | POST | /api/alerts/check | 立即跑一次通道探针 |
-| POST | /api/cache/clear | 一键清缓存：首页 SWR、推荐池、vendor 缓存与官方播放模型缓存 |
+| POST | /api/cache/clear | 一键清缓存：首页 SWR、推荐池、vendor 缓存、官方播放模型缓存与解密分集缓存 |
+| POST | /api/prewarm | 预热内置红果的下一集：{ source, id, quality }；只接受内置源，返回 202；队列满时 `{ ok:true, queued:false, busy:true }` |
 
 ### 认证与个人数据
 
@@ -528,7 +545,7 @@ hongguo-web/
 │  ├─ recommend.mjs                 # 推荐 / 猜你喜欢排序
 │  ├─ db.mjs / users.mjs            # SQLite 与用户数据
 │  ├─ http.mjs                      # 路由、鉴权、访问日志
-│  ├─ selftest.mjs                  # 离线自测（182 断言）
+│  ├─ selftest.mjs                  # 离线自测（269 断言）
 │  ├─ scripts/smoke.mjs             # 发布冒烟
 │  └─ sources/                      # JS 源运行时、沙箱、管理
 ├─ sources/builtin/                 # qimao / xifan / xingya / niuniu（红果是内置伪源，由 provider 提供）
@@ -559,6 +576,8 @@ hongguo-web/
 - **SDK 首次取址较慢**：第一次播放要下载约 5.4MB 官方 SDK 素材到 `DATA_DIR/sdk-cache`，约多花 3–5 秒；之后每集取址 1.5–3 秒。缓存被删除后会重新下载。
 - **Windows Docker Desktop 取址限制**：部分 Windows Docker Desktop（WSL2 NAT）环境无法完成到 `log.snssdk.com` 的 TLS 握手，首次 SDK 设备注册会失败；v0.14.35 起会自动改走 currentApp 的 video_tab GET，仍可拿 1080P，通常无需再处理。若仍想恢复 SDK 通道，可把一份可用实例的 `sdk-cache/device.json`（以及同目录的 `libmetasec_ml.so`、`sdk-app-config.encoded`）复制到 `DATA_DIR/sdk-cache` 后重启。
 - **替代源依赖同名剧**：按标题相似度跨源匹配；红果独播剧、译名差异大的剧通常找不到候选。
+- **解密缓存**：只缓存内置红果的完整分集，第三方 JS 源与转码产物不进入该缓存；默认最多 30 集 / 2GB / 24 小时，超出按最近使用淘汰。`/api/cache/clear` 会连同缓存文件一起删除。
+- **代理上游熔断**：/api/media、/api/hls 只根据 403/429/5xx、非 HLS 清单等「明确拒绝」拉闸，DNS/TLS/超时按瞬态处理、不拉闸；内置红果的取址熔断是另一套，不受这里影响。
 - **账号数据库**：DATA_DIR/hongguo.db；必须挂到本地目录，备份直接拷这个文件（建议先停容器）。
 - **PWA**：Service Worker 只在 https:// 或 http://localhost 启用；局域网纯 HTTP 可用但没有离线缓存、不能安装。
 - **清晰度取决于源**：只有提供 master playlist 的 HLS 源才有档位可切；单码率 HLS 与 MP4 直链只有一项。
@@ -571,6 +590,7 @@ hongguo-web/
 
 最新发布见 [Releases](https://github.com/kid941005/hongguo-web/releases)。main 对应 `:edge`；正式版本打 v* 标签并同时推 `:版本号` 与 `:latest`。
 
+- **v0.14.39**：播放稳定性与上游成本优化。内置红果新增「解密后落盘」缓存：完整 MP4 落在 DATA_DIR/episode-cache，后续同一集直接按 Range 从磁盘直出，不再重复取址/解密；播放器起播 3 秒后静默预热下一集，默认 30 集 / 2GB / 24h / 1 路串行，可用 EPISODE_CACHE* 调整或关闭。缓存按上游实际档位匹配，auto 预热的 1080P 文件可被 1080P 转码直接复用（实测转码清单 512ms 命中，不再回上游）。新增 POST /api/prewarm 与 metrics.episodeCache；POST /api/cache/clear 一并清理解密缓存。第三方 /api/media、/api/hls 代理按上游 origin 做 403/429/5xx 熔断（30 秒起、翻倍封顶 5 分钟、半开单探测），冷却期返回 503 + Retry-After；访问日志与首块异常按 30 秒窗口节流，HLS 分片路径归一化后合并。selftest 269 assertions；真红果预热 12,061,978 字节 / 1080p HEVC，浏览器播放 1080P 出帧、无 JS 异常。
 - **v0.14.38**：详情页视觉升级，与首页 v0.14.37 的深色电影感统一。新增详情 Hero：模糊封面背景 + 倾斜海报 + 来源 kicker + 大标题 + 集数/标签胶囊；简介默认 5 行并支持「展开 / 收起」；收藏、追更改为玻璃按钮。季表、线路、续播面板统一玻璃质感，选集区新增 EPISODES / 选集 / 线路提示与总集数徽标；桌面海报与信息左右排布，手机（≤680）改为海报 + 标题两列、简介与操作跨列，窄屏逐级缩小标题与海报。所有既有功能（选集、季切换、播放、收藏登录提示）保持。实测 1440–320 共 13 档宽度无横向溢出，320 长标题 4 行稳定，浅 / 深色正常，控制台 0 异常，selftest 241 assertions 通过。
 - **v0.14.37**：首页与列表页视觉升级，延续播放器的深色电影感与红橙氛围。首页新增「今日精选」Hero：取首页前 6 部有封面的剧轮播展示，含标题、集数/来源、三行简介、标签与「查看详情 / 换一部」，桌面右侧倾斜海报、手机隐藏海报并以模糊背景铺满；Hero 中的 6 部从网格剔除，列表计数仍按总数显示。新增列表头（频道 kicker、标题、副标题、部数胶囊），频道 chips 改为单行横向滚动；卡片改为透明容器 + 圆角海报 + 渐变遮罩 + 悬停播放键，标题更大，整卡支持键盘 Enter/Space 打开详情。分类、搜索、推荐、猜你喜欢分别显示对应标题；空态、自动加载与浅色/深色主题同步适配。实测 1280/390/320/844x390 无横向溢出，交互、换源、聚合搜索与主题切换均正常，selftest 241 assertions 通过。
 - **v0.14.36**：播放器界面重做，参考 ArtPlayer / xgplayer 的覆盖层控制方式。顶部显示剧名、第 x/y 集、线路与当前解码分辨率，右侧一键关闭；中央大播放键；底部缓冲/进度条与播放、±10 秒、音量、倍速、清晰度、选集、连播、下一集、全屏；控制层 2.6 秒无操作自动淡出，鼠标移动或按键唤醒，暂停时保持可见。播放中可拉出选集抽屉（桌面右侧、手机底部）直接切集；自动连播在抽屉打开时暂停，避免切集冲突。手机端播放器整屏显示、工具条分两行并隐藏音量滑杆；横屏矮窗口（≤560px 高）自动铺满并隐藏键盘提示，竖屏视频保持等比不变形。另修复打开播放器时页面仍可滚动、关闭后未释放滚动锁的问题，Esc 现在会先关菜单/退出全屏，再按一次关闭播放器。selftest 241 assertions 通过。
